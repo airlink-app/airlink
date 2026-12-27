@@ -1,6 +1,14 @@
 package com.airlink.ui
 
 import android.Manifest
+import android.app.StatusBarManager
+import android.content.ComponentName
+import android.graphics.drawable.Icon
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
+import com.airlink.R
+import com.airlink.tile.AirLinkTile
 import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.location.LocationManager
@@ -30,13 +38,33 @@ class MainActivity : ComponentActivity() {
         if (uris.isNotEmpty()) controller.select(uris)
     }
 
+    private val photo = registerForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null && !controller.people.setAvatar(uri)) toast("Couldn't use that picture.")
+    }
+
+    private fun addTile() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return toast("Pull down quick settings, tap edit, then drag AirLink to the top.")
+        }
+        getSystemService(StatusBarManager::class.java).requestAddTileService(
+            ComponentName(this, AirLinkTile::class.java), "AirLink",
+            Icon.createWithResource(this, R.drawable.ic_airlink), mainExecutor,
+        ) { result ->
+            if (result == StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED) toast("Already added.")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val bars = SystemBarStyle.light(0, 0)
+        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         setContent {
             AirLinkScreen(
                 controller = controller,
                 onSend = { withAccess { picker.launch(arrayOf("*/*")) } },
                 onReceive = { withAccess { controller.receive() } },
+                onPhoto = { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                onAddTile = ::addTile,
             )
         }
         if (savedInstanceState == null) handleShare(intent)

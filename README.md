@@ -1,4 +1,4 @@
-# AirLink (MVP, v0.1.0)
+# AirLink (MVP, v0.2.0)
 
 Offline file sharing between Android 10+ phones with Google Play services, using Nearby Connections.
 
@@ -13,8 +13,8 @@ Offline file sharing between Android 10+ phones with Google Play services, using
 | Debug APK | Built by GitHub Actions (run 52135496022) |
 
 ## Not implemented yet
-QR pairing, trusted devices, history, settings, custom destination, custom device name, retry button,
-resume, transfer queue, shared plain text (EXTRA_TEXT), branded icon and theme, separate transport
+QR pairing, visibility options, history, further settings, custom destination, retry button,
+resume, transfer queue, shared plain text (EXTRA_TEXT), separate transport
 interface, ViewModels, multi-module layout.
 
 ## Build
@@ -44,3 +44,10 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - [ ] Video, PDF, ZIP, 100 MB, 1 GB: compare SHA-256 on both sides
 - [ ] Duplicate filename, cancel midway, walk out of range, lock screen
 - [ ] Bluetooth off, Wi-Fi off, low storage
+
+## New in 0.2.0
+- Quick settings button, light theme with animations, profile name and picture, paired devices.
+- Pairing: each install has a keystore key and signs every connection. The code is shown unless both
+  phones already saved each other. The receiver still taps Accept every time.
+- Both phones need 0.2.0. It does not connect to 0.1.0.
+- Built and unit tested by CI only; test on two phones.

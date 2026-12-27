@@ -26,6 +26,21 @@ class ProtocolTest {
         assertNull(Protocol.decode(Protocol.encode(Msg.Item(0, "a", "b", 1, "nothex"))))
     }
 
+    @Test fun helloRoundTripsAndSignatureIsBoundToConnection() {
+        val pair = java.security.KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
+        val token = byteArrayOf(1, 2, 3)
+        val signature = java.security.Signature.getInstance("SHA256withECDSA").run {
+            initSign(pair.private); update(handshakeData(token, true)); sign()
+        }
+        val hello = Protocol.decode(
+            Protocol.encode(Msg.Hello("Ana", pair.public.encoded, signature, byteArrayOf(7))),
+        ) as Msg.Hello
+        assertEquals("Ana", hello.name)
+        assertTrue(verifySignature(hello.publicKey, handshakeData(token, true), hello.signature))
+        assertTrue(!verifySignature(hello.publicKey, handshakeData(token, false), hello.signature))
+        assertTrue(!verifySignature(hello.publicKey, handshakeData(byteArrayOf(9), true), hello.signature))
+    }
+
     @Test fun sanitizesNames() {
         assertEquals("passwd", safeFileName("../../etc/passwd"))
         assertEquals("a_b.txt", safeFileName("a:b.txt"))

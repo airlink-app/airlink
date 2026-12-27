@@ -2,7 +2,6 @@ package com.airlink.transfer
 
 import android.content.Context
 import android.net.Uri
-import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
@@ -10,6 +9,12 @@ import com.airlink.core.Msg
 import com.airlink.core.Protocol
 import com.airlink.core.Speed
 import com.airlink.core.SpeedMeter
+import com.airlink.core.deviceId
+import com.airlink.core.handshakeData
+import com.airlink.core.verifySignature
+import com.airlink.people.Identity
+import com.airlink.people.People
+import com.airlink.people.Person
 import com.airlink.files.FileStore
 import com.airlink.files.Prepared
 import com.airlink.files.SourceFile
@@ -23,7 +28,7 @@ import kotlinx.coroutines.flow.update
 
 enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Offered, Transferring, Verifying, Done }
 
-data class Peer(val id: String, val name: String)
+data class Peer(val id: String, val name: String, val tag: String)
 
 data class UiState(
     val phase: Phase = Phase.Idle,
@@ -39,6 +44,8 @@ data class UiState(
     val speed: Speed? = null,
     val verified: Int = 0,
     val message: String = "",
+    val success: Boolean = false,
+    val peerAvatar: ByteArray? = null,
 )
 
 /**
@@ -52,7 +59,16 @@ class TransferController(private val context: Context) {
     private val store = FileStore(context)
     private val strategy = Strategy.P2P_POINT_TO_POINT
     private val serviceId = "com.airlink.transfer.v1"
-    private val deviceName = Build.MODEL.take(40)
+    val identity = Identity()
+    val people = People(context)
+    private val advertisedName get() = identity.id.take(8) + "|" + people.profile.value.name
+
+    private var token = ByteArray(0)
+    private var peer: Person? = null
+    private var peerKnowsMe: Boolean? = null
+    private var iConfirmed = false
+    private var peerConfirmed = false
+    private var proceeded = false
 
     private val _state = MutableStateFlow(UiState())
     val state = _state.asStateFlow()
@@ -106,7 +122,7 @@ class TransferController(private val context: Context) {
         if (busy) return
         reset()
         set { copy(phase = Phase.Advertising, sending = false) }
-        client.startAdvertising(deviceName, serviceId, lifecycle, AdvertisingOptions.Builder().setStrategy(strategy).build())
+        client.startAdvertising(advertisedName, serviceId, lifecycle, AdvertisingOptions.Builder().setStrategy(strategy).build())
             .addOnFailureListener { set { copy(message = "Check Bluetooth, Wi-Fi and permissions, then try again.") } }
     }
 
@@ -115,16 +131,37 @@ class TransferController(private val context: Context) {
         endpoint = peer.id
         set { copy(phase = Phase.Connecting, peerName = peer.name) }
         client.stopDiscovery()
-        client.requestConnection(deviceName, peer.id, lifecycle)
+        client.requestConnection(advertisedName, peer.id, lifecycle)
             .addOnFailureListener { fail("Couldn't connect. Try again.", it) }
     }
 
-    /** Both people confirm the same code before any file information is exchanged. */
+    /** First-time pairing: both people compare the code before any file information is exchanged. */
     fun confirmCode() {
-        val id = endpoint ?: return
         if (phase != Phase.Confirm) return
         set { copy(phase = Phase.Connecting) }
-        client.acceptConnection(id, payloads).addOnFailureListener { fail("Couldn't connect. Try again.", it) }
+        confirmLocally()
+    }
+
+    private fun confirmLocally() {
+        iConfirmed = true
+        send(Msg.Confirm)
+        proceedIfReady()
+    }
+
+    /** Skip the code only when BOTH devices already saved each other and the signatures check out. */
+    private fun evaluateTrust() {
+        val other = peer ?: return
+        val knowsMe = peerKnowsMe ?: return
+        if (iConfirmed || phase != Phase.Connecting) return
+        if (knowsMe && people.isPaired(other.id)) confirmLocally() else set { copy(phase = Phase.Confirm) }
+    }
+
+    private fun proceedIfReady() {
+        val other = peer ?: return
+        if (!iConfirmed || !peerConfirmed || proceeded) return
+        proceeded = true
+        people.save(other)
+        if (_state.value.sending) offerFiles() else set { copy(phase = Phase.AwaitingApproval) }
     }
 
     fun acceptOffer() {
@@ -194,10 +231,16 @@ class TransferController(private val context: Context) {
         doneBytes = 0
         meter = null
         store.clearStaging()
+        token = ByteArray(0)
+        peer = null
+        peerKnowsMe = null
+        iConfirmed = false
+        peerConfirmed = false
+        proceeded = false
     }
 
     /** Ends the session but keeps the result on screen. Disconnect is delayed so the last message is delivered. */
-    private fun finish(message: String) {
+    private fun finish(message: String, success: Boolean = false) {
         if (phase == Phase.Done) return
         val id = endpoint
         scope.cancel()
@@ -205,7 +248,7 @@ class TransferController(private val context: Context) {
         client.stopDiscovery()
         client.stopAdvertising()
         release()
-        set { copy(phase = Phase.Done, message = message) }
+        set { copy(phase = Phase.Done, message = message, success = success) }
         scope.launch {
             delay(1000)
             id?.let { client.disconnectFromEndpoint(it) }
@@ -231,7 +274,12 @@ class TransferController(private val context: Context) {
 
     private val discovery = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) =
-            set { copy(peers = peers.filterNot { it.id == id } + Peer(id, info.endpointName)) }
+            set {
+                val tag = info.endpointName.substringBefore('|', "")
+                val name = info.endpointName.substringAfter('|').take(30)
+                // Replace an older entry from the same device so it isn't listed twice.
+                copy(peers = peers.filterNot { it.id == id || (tag.isNotEmpty() && it.tag == tag) } + Peer(id, name, tag))
+            }
 
         override fun onEndpointLost(id: String) = set { copy(peers = peers.filterNot { it.id == id }) }
     }
@@ -245,7 +293,11 @@ class TransferController(private val context: Context) {
             }
             endpoint = id
             client.stopAdvertising()
-            set { copy(phase = Phase.Confirm, peerName = info.endpointName, code = info.authenticationDigits) }
+            token = info.rawAuthenticationToken
+            val name = info.endpointName.substringAfter('|').take(30)
+            set { copy(phase = Phase.Connecting, peerName = name, code = info.authenticationDigits) }
+            // Encrypted channel only. Nothing about files is sent until identity is settled.
+            client.acceptConnection(id, payloads).addOnFailureListener { fail("Couldn't connect. Try again.", it) }
         }
 
         override fun onConnectionResult(id: String, resolution: ConnectionResolution) {
@@ -253,7 +305,9 @@ class TransferController(private val context: Context) {
             if (!resolution.status.isSuccess) return fail("The connection was declined or failed.")
             runCatching { TransferService.start(context) }
                 .onFailure { Log.w("AirLink", "Foreground service not started", it) }
-            if (_state.value.sending) offerFiles() else set { copy(phase = Phase.AwaitingApproval) }
+            val me = people.profile.value
+            val signature = identity.sign(handshakeData(token, _state.value.sending))
+            send(Msg.Hello(me.name, identity.publicKey, signature, me.avatar ?: ByteArray(0)))
         }
 
         override fun onDisconnected(id: String) {
@@ -345,6 +399,18 @@ class TransferController(private val context: Context) {
         val sending = _state.value.sending
         when {
             msg is Msg.Cancel -> finish("The other device cancelled.")
+            msg is Msg.Hello && peer == null -> {
+                if (!verifySignature(msg.publicKey, handshakeData(token, !sending), msg.signature)) {
+                    return fail("Couldn't verify the other device.")
+                }
+                val other = Person(deviceId(msg.publicKey), msg.name, msg.avatar.takeIf { it.isNotEmpty() })
+                peer = other
+                set { copy(peerName = other.name, peerAvatar = other.avatar) }
+                send(Msg.Trust(people.isPaired(other.id)))
+                evaluateTrust()
+            }
+            msg is Msg.Trust -> { peerKnowsMe = msg.known; evaluateTrust() }
+            msg is Msg.Confirm -> { peerConfirmed = true; proceedIfReady() }
             !sending && msg is Msg.Offer && offer == null && phase == Phase.AwaitingApproval -> offer = msg
             !sending && msg is Msg.Item && phase == Phase.AwaitingApproval -> addItem(msg)
             !sending && msg is Msg.Sending && accepted && msg.index in items -> {
@@ -364,7 +430,7 @@ class TransferController(private val context: Context) {
                 doneBytes += prepared[msg.index].size
                 set { copy(verified = verified + 1, bytes = doneBytes) }
                 if (msg.index + 1 < prepared.size) sendFile(msg.index + 1)
-                else finish("Sent and verified ${prepared.size} file(s).")
+                else finish("Sent ${prepared.size} file(s)", success = true)
             }
         }
     }
@@ -401,7 +467,7 @@ class TransferController(private val context: Context) {
             doneBytes += item.size
             set { copy(verified = verified + 1, bytes = doneBytes) }
             if (_state.value.verified == items.size) {
-                finish("Received and verified ${items.size} file(s) in Downloads/AirLink.")
+                finish("Saved ${items.size} file(s) to Downloads/AirLink", success = true)
             }
         }
     }

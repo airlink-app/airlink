@@ -6,7 +6,10 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.KeyFactory
 import java.security.MessageDigest
+import java.security.Signature
+import java.security.spec.X509EncodedKeySpec
 
 /** Control messages sent as Nearby BYTES payloads. No Android dependencies, so it is unit tested on the JVM. */
 sealed interface Msg {
@@ -17,12 +20,24 @@ sealed interface Msg {
     data class Sending(val index: Int, val payloadId: Long) : Msg
     data class Result(val index: Int, val ok: Boolean) : Msg
     data object Cancel : Msg
+    class Hello(val name: String, val publicKey: ByteArray, val signature: ByteArray, val avatar: ByteArray) : Msg
+    data class Trust(val known: Boolean) : Msg
+    data object Confirm : Msg
 }
 
 object Protocol {
-    private const val VERSION = 1
+    private const val VERSION = 2
     const val MAX_FILES = 500
     private val SHA = Regex("[0-9a-f]{64}")
+
+    const val MAX_AVATAR = 24_000
+
+    private fun DataOutputStream.writeBlock(b: ByteArray) { writeInt(b.size); write(b) }
+    private fun DataInputStream.readBlock(max: Int): ByteArray {
+        val n = readInt()
+        require(n in 0..max)
+        return ByteArray(n).also { readFully(it) }
+    }
 
     fun encode(msg: Msg): ByteArray {
         val bytes = ByteArrayOutputStream()
@@ -39,6 +54,12 @@ object Protocol {
                 is Msg.Sending -> { o.writeByte(5); o.writeInt(msg.index); o.writeLong(msg.payloadId) }
                 is Msg.Result -> { o.writeByte(6); o.writeInt(msg.index); o.writeBoolean(msg.ok) }
                 Msg.Cancel -> o.writeByte(7)
+                is Msg.Hello -> {
+                    o.writeByte(8); o.writeUTF(msg.name)
+                    o.writeBlock(msg.publicKey); o.writeBlock(msg.signature); o.writeBlock(msg.avatar)
+                }
+                is Msg.Trust -> { o.writeByte(9); o.writeBoolean(msg.known) }
+                Msg.Confirm -> o.writeByte(10)
             }
         }
         return bytes.toByteArray()
@@ -58,6 +79,9 @@ object Protocol {
             5 -> Msg.Sending(i.readInt(), i.readLong())
             6 -> Msg.Result(i.readInt(), i.readBoolean())
             7 -> Msg.Cancel
+            8 -> Msg.Hello(i.readUTF().take(30), i.readBlock(200), i.readBlock(200), i.readBlock(MAX_AVATAR))
+            9 -> Msg.Trust(i.readBoolean())
+            10 -> Msg.Confirm
             else -> error("unknown type")
         }
         require(i.read() == -1)
@@ -79,6 +103,18 @@ fun safeFileName(raw: String): String {
     if (stem.isNotEmpty() && stem.last().isHighSurrogate()) stem = stem.dropLast(1)
     return stem.ifEmpty { "file" } + ext
 }
+
+/** What each side signs. The token is unique to one connection; the role stops a signature being echoed back. */
+fun handshakeData(token: ByteArray, fromSender: Boolean): ByteArray =
+    "airlink-hello".toByteArray() + (if (fromSender) 1 else 2).toByte() + token
+
+fun verifySignature(publicKey: ByteArray, data: ByteArray, signature: ByteArray): Boolean = runCatching {
+    val key = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(publicKey))
+    Signature.getInstance("SHA256withECDSA").run { initVerify(key); update(data); verify(signature) }
+}.getOrDefault(false)
+
+/** Stable device identifier derived from its public key. */
+fun deviceId(publicKey: ByteArray): String = copyAndHash(publicKey.inputStream()).sha256
 
 data class Digest(val size: Long, val sha256: String)
 
