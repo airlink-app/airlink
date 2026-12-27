@@ -24,6 +24,8 @@ sealed interface Msg {
     class Hello(val name: String, val publicKey: ByteArray, val signature: ByteArray, val avatar: ByteArray) : Msg
     data class Trust(val known: Boolean) : Msg
     data object Confirm : Msg
+    /** A message type added by a newer version. Ignored so versions stay compatible. */
+    data object Unknown : Msg
 }
 
 object Protocol {
@@ -61,6 +63,7 @@ object Protocol {
                 }
                 is Msg.Trust -> { o.writeByte(9); o.writeBoolean(msg.known) }
                 Msg.Confirm -> o.writeByte(10)
+                Msg.Unknown -> o.writeByte(127)
                 is Msg.Hash -> { o.writeByte(11); o.writeInt(msg.index); o.writeUTF(msg.sha256) }
             }
         }
@@ -85,11 +88,23 @@ object Protocol {
             9 -> Msg.Trust(i.readBoolean())
             10 -> Msg.Confirm
             11 -> Msg.Hash(i.readInt(), i.readUTF()).also { require(SHA.matches(it.sha256)) }
-            else -> error("unknown type")
+            else -> Msg.Unknown
         }
-        require(i.read() == -1)
+        require(msg == Msg.Unknown || i.read() == -1)
         msg
     }.getOrNull()
+}
+
+/** Versions up to 4 advertised "tag|name"; later ones add "~version" to the tag. */
+data class Advert(val tag: String, val version: Int, val name: String)
+
+fun parseAdvert(raw: String): Advert {
+    val head = raw.substringBefore('|', "")
+    return Advert(
+        head.substringBefore('~'),
+        head.substringAfter('~', "").toIntOrNull() ?: 4,
+        raw.substringAfter('|').take(30),
+    )
 }
 
 /** Removes path parts and characters that storage rejects, keeping the extension. */

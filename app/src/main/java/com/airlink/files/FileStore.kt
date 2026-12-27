@@ -119,6 +119,14 @@ class FileStore(private val context: Context) {
         runCatching { resolver.delete(payload, null, null) }
     }
 
+    /** A copy of the installed app, so it can be sent to another phone offline. */
+    suspend fun appPackage(): Uri = withContext(Dispatchers.IO) {
+        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        val copy = File(context.cacheDir, "AirLink-${info.versionName}.apk")
+        File(context.applicationInfo.sourceDir).copyTo(copy, overwrite = true)
+        Uri.fromFile(copy)
+    }
+
     fun clearStaging() {
         context.cacheDir.listFiles { f -> f.name.startsWith("send-") }?.forEach { it.delete() }
     }

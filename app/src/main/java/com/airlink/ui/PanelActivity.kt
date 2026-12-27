@@ -10,6 +10,8 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import com.airlink.files.FileStore
+import java.io.File
 import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
@@ -29,6 +31,10 @@ import kotlinx.coroutines.launch
 
 /** The see-through pop-up opened by the quick settings button and the Share menu. */
 class PanelActivity : ComponentActivity() {
+    companion object {
+        const val SEND_APP = "com.airlink.SEND_APP"
+    }
+
     private val controller get() = (application as AirLinkApp).controller
 
     private var bluetoothOn by mutableStateOf(false)
@@ -82,9 +88,13 @@ class PanelActivity : ComponentActivity() {
                 onSend = { extend(); picker.launch(arrayOf("*/*")) },
                 onReceive = { extend(); controller.receive() },
                 onClose = ::close,
+                onSendUpdate = ::sendApp,
             )
         }
-        if (savedInstanceState == null) readShare(intent)
+        if (savedInstanceState == null) {
+            readShare(intent)
+            if (intent.action == SEND_APP) sendApp()
+        }
         extend()
         watch()
         permissions.launch(wanted())
@@ -95,6 +105,7 @@ class PanelActivity : ComponentActivity() {
         setIntent(intent)
         extend()
         readShare(intent)
+        if (intent.action == SEND_APP) sendApp()
     }
 
     override fun onStart() {
@@ -178,7 +189,22 @@ class PanelActivity : ComponentActivity() {
             }
             intent.clipData?.let { clip -> repeat(clip.itemCount) { i -> clip.getItemAt(i).uri?.let(::add) } }
         }.filter { it.scheme == "content" && it.authority?.startsWith(packageName) != true }.distinct()
-        if (uris.isEmpty()) toast("No readable files were shared.") else shared = uris
+        val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        shared = when {
+            uris.isNotEmpty() -> uris
+            !text.isNullOrBlank() ->
+                listOf(Uri.fromFile(File(cacheDir, "Shared text.txt").apply { writeText(text) }))
+            else -> null.also { toast("Nothing to share was found.") }
+        }
+    }
+
+    private fun sendApp() {
+        if (controller.busy) return toast("Finish the current transfer first.")
+        extend()
+        lifecycleScope.launch {
+            controller.reset()
+            shared = listOf(FileStore(applicationContext).appPackage())
+        }
     }
 
     private fun required(): List<String> = buildList {

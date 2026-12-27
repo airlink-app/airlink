@@ -11,6 +11,7 @@ import com.airlink.core.Speed
 import com.airlink.core.SpeedMeter
 import com.airlink.core.deviceId
 import com.airlink.core.handshakeData
+import com.airlink.core.parseAdvert
 import com.airlink.core.verifySignature
 import com.airlink.people.Identity
 import com.airlink.people.People
@@ -29,7 +30,7 @@ import kotlinx.coroutines.flow.update
 
 enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Offered, Transferring, Verifying, Done }
 
-data class Peer(val id: String, val name: String, val tag: String)
+data class Peer(val id: String, val name: String, val tag: String, val version: Int)
 
 data class UiState(
     val phase: Phase = Phase.Idle,
@@ -47,6 +48,7 @@ data class UiState(
     val message: String = "",
     val success: Boolean = false,
     val link: String = "",
+    val peerVersion: Int = 0,
     val peerAvatar: ByteArray? = null,
 )
 
@@ -63,7 +65,9 @@ class TransferController(private val context: Context) {
     private val serviceId = "com.airlink.transfer.v1"
     val identity = Identity()
     val people = People(context)
-    private val advertisedName get() = identity.id.take(8) + "|" + people.profile.value.name
+    @Suppress("DEPRECATION")
+    val version = context.packageManager.getPackageInfo(context.packageName, 0).versionCode
+    private val advertisedName get() = "${identity.id.take(8)}~$version|${people.profile.value.name}"
 
     private var token = ByteArray(0)
     private var peer: Person? = null
@@ -287,10 +291,9 @@ class TransferController(private val context: Context) {
     private val discovery = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) =
             set {
-                val tag = info.endpointName.substringBefore('|', "")
-                val name = info.endpointName.substringAfter('|').take(30)
+                val (tag, theirs, name) = parseAdvert(info.endpointName)
                 // Replace an older entry from the same device so it isn't listed twice.
-                copy(peers = peers.filterNot { it.id == id || (tag.isNotEmpty() && it.tag == tag) } + Peer(id, name, tag))
+                copy(peers = peers.filterNot { it.id == id || (tag.isNotEmpty() && it.tag == tag) } + Peer(id, name, tag, theirs))
             }
 
         override fun onEndpointLost(id: String) = set { copy(peers = peers.filterNot { it.id == id }) }
@@ -306,8 +309,13 @@ class TransferController(private val context: Context) {
             endpoint = id
             client.stopAdvertising()
             token = info.rawAuthenticationToken
-            val name = info.endpointName.substringAfter('|').take(30)
-            set { copy(phase = Phase.Connecting, peerName = name, code = info.authenticationDigits) }
+            val advert = parseAdvert(info.endpointName)
+            set {
+                copy(
+                    phase = Phase.Connecting, peerName = advert.name, peerVersion = advert.version,
+                    code = info.authenticationDigits,
+                )
+            }
             // Encrypted channel only. Nothing about files is sent until identity is settled.
             client.acceptConnection(id, payloads).addOnFailureListener { fail("Couldn't connect. Try again.", it) }
         }
@@ -393,7 +401,7 @@ class TransferController(private val context: Context) {
             if (id != endpoint) return
             when (payload.type) {
                 Payload.Type.BYTES -> payload.asBytes()?.let(Protocol::decode)?.let(::handle)
-                    ?: fail("The other device sent something AirLink can't read.")
+                    ?: fail("These AirLink versions can't work together. Update both phones.")
                 Payload.Type.FILE -> {
                     // Files are only allowed after the person has accepted the offer.
                     if (accepted) incomingFiles[payload.id] = payload else client.cancelPayload(payload.id)
@@ -431,6 +439,7 @@ class TransferController(private val context: Context) {
     private fun handle(msg: Msg) {
         val sending = _state.value.sending
         when {
+            msg is Msg.Unknown -> Unit
             msg is Msg.Cancel -> finish("The other device cancelled.")
             msg is Msg.Hello && peer == null -> {
                 if (!verifySignature(msg.publicKey, handshakeData(token, !sending), msg.signature)) {

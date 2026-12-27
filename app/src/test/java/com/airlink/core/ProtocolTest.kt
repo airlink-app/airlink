@@ -41,6 +41,12 @@ class ProtocolTest {
         assertTrue(!verifySignature(hello.publicKey, handshakeData(byteArrayOf(9), true), hello.signature))
     }
 
+    @Test fun staysCompatibleAcrossVersions() {
+        assertEquals(Msg.Unknown, Protocol.decode(byteArrayOf(3, 99, 1, 2)))
+        assertEquals(Advert("abcd1234", 4, "Ana"), parseAdvert("abcd1234|Ana"))
+        assertEquals(Advert("abcd1234", 7, "Ana"), parseAdvert("abcd1234~7|Ana"))
+    }
+
     @Test fun sanitizesNames() {
         assertEquals("passwd", safeFileName("../../etc/passwd"))
         assertEquals("a_b.txt", safeFileName("a:b.txt"))

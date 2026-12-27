@@ -49,6 +49,7 @@ fun PanelScreen(
     onSend: () -> Unit,
     onReceive: () -> Unit,
     onClose: () -> Unit,
+    onSendUpdate: () -> Unit,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val me by controller.people.profile.collectAsStateWithLifecycle()
@@ -118,7 +119,7 @@ fun PanelScreen(
                             Screen.Code -> Code(state, controller)
                             Screen.Request -> Request(state, controller)
                             Screen.Working -> Working(state, controller)
-                            Screen.Done -> Done(state, controller, onClose)
+                            Screen.Done -> Done(state, controller, onClose, onSendUpdate)
                         }
                     }
                 }
@@ -222,7 +223,9 @@ private fun PeerBubble(peer: Peer, paired: List<Person>, controller: TransferCon
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Avatar(peer.name, saved?.avatar, 72.dp)
             Label(peer.name, 13.sp, lines = 1)
-            if (saved != null) Sub("Paired")
+            if (peer.version < controller.version) Sub("Needs update")
+            else if (peer.version > controller.version) Sub("Newer version")
+            else if (saved != null) Sub("Paired")
         }
     }
 }
@@ -324,7 +327,9 @@ private fun Stat(name: String, value: String) {
 }
 
 @Composable
-private fun Done(state: UiState, controller: TransferController, onClose: () -> Unit) {
+private fun Done(
+    state: UiState, controller: TransferController, onClose: () -> Unit, onSendUpdate: () -> Unit,
+) {
     val draw = remember { Animatable(0f) }
     val pop = remember { Animatable(0.4f) }
     LaunchedEffect(Unit) { pop.animateTo(1f, spring(0.45f, 260f)) }
@@ -350,6 +355,12 @@ private fun Done(state: UiState, controller: TransferController, onClose: () -> 
         }
     }
     Label(state.message, 20.sp, FontWeight.Bold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center, lines = 4)
+    if (state.peerVersion in 1 until controller.version) {
+        Sub("${state.peerName} has an older AirLink.", align = TextAlign.Center)
+        Secondary("Send them the update", onClick = onSendUpdate)
+    } else if (state.peerVersion > controller.version) {
+        Sub("${state.peerName} has a newer AirLink. Ask them to send it to you.", align = TextAlign.Center)
+    }
     Primary("Done", onClick = onClose)
     Secondary("Share more", onClick = controller::reset)
 }

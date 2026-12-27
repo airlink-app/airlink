@@ -60,3 +60,8 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Configurable on-time (1, 3, 5 or 10 minutes).
 - Font: Inter (SIL Open Font License).
 - Both phones need 0.3.0. Speeds have not been benchmarked.
+
+## New in 0.5.0
+- Works with 0.3.0 and 0.4.0 (not older). Unknown future messages are ignored.
+- Shows when the other phone is on a different version. The newer phone can send the app over AirLink.
+- Shared text and links arrive as a .txt file. Folders are not supported.

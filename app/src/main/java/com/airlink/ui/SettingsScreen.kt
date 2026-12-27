@@ -25,7 +25,10 @@ private val durations = listOf(1, 3, 5, 10)
 
 /** The app itself: profile and settings only, on plain white. */
 @Composable
-fun SettingsScreen(controller: TransferController, onPhoto: () -> Unit, onAddTile: () -> Unit) {
+fun SettingsScreen(
+    controller: TransferController, versionName: String, onPhoto: () -> Unit, onAddTile: () -> Unit,
+    onSendApp: () -> Unit, onCheckUpdate: () -> Unit,
+) {
     val me by controller.people.profile.collectAsStateWithLifecycle()
     val paired by controller.people.paired.collectAsStateWithLifecycle()
     var minutes by remember { mutableStateOf(controller.people.onMinutes) }
@@ -81,7 +84,14 @@ fun SettingsScreen(controller: TransferController, onPhoto: () -> Unit, onAddTil
                     }
                 }
             }
-            Appear(3) { Primary("Add to quick settings", onClick = onAddTile) }
+            Appear(3) {
+                Card {
+                    Label("Updates · version $versionName", 16.sp, FontWeight.SemiBold)
+                    Pill("Send AirLink to another phone", "›", onClick = onSendApp)
+                    Pill("Check for a newer version", "›", onClick = onCheckUpdate)
+                }
+            }
+            Appear(4) { Primary("Add to quick settings", onClick = onAddTile) }
             Sub(
                 "Send and receive from quick settings or the Share menu.",
                 Modifier.fillMaxWidth(), TextAlign.Center,

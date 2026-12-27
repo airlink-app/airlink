@@ -2,7 +2,9 @@ package com.airlink.ui
 
 import android.app.StatusBarManager
 import android.content.ComponentName
+import android.content.Intent
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -31,6 +33,15 @@ class MainActivity : ComponentActivity() {
         setContent {
             SettingsScreen(
                 controller = controller,
+                versionName = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty(),
+                onSendApp = {
+                    startActivity(Intent(this, PanelActivity::class.java).setAction(PanelActivity.SEND_APP))
+                },
+                onCheckUpdate = {
+                    val page = Uri.parse("https://github.com/airlink-app/airlink/actions")
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, page)) }
+                        .onFailure { toast("No browser found.") }
+                },
                 onPhoto = { photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 onAddTile = ::addTile,
             )
