@@ -1,0 +1,55 @@
+package com.airlink.core
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+
+class ProtocolTest {
+    private val sha = "a".repeat(64)
+
+    @Test fun messagesRoundTrip() {
+        listOf(
+            Msg.Offer(2, 5_000_000_000L), Msg.Item(1, "été 📷.jpg", "image/jpeg", 42, sha),
+            Msg.Accept, Msg.Reject, Msg.Sending(0, -99L), Msg.Result(3, false), Msg.Cancel,
+        ).forEach { assertEquals(it, Protocol.decode(Protocol.encode(it))) }
+    }
+
+    @Test fun rejectsBadInput() {
+        assertNull(Protocol.decode(byteArrayOf()))
+        assertNull(Protocol.decode(byteArrayOf(9, 3)))
+        assertNull(Protocol.decode(Protocol.encode(Msg.Accept) + 0))
+        assertNull(Protocol.decode(Protocol.encode(Msg.Offer(0, 1))))
+        assertNull(Protocol.decode(Protocol.encode(Msg.Item(0, "a", "b", -1, sha))))
+        assertNull(Protocol.decode(Protocol.encode(Msg.Item(0, "a", "b", 1, "nothex"))))
+    }
+
+    @Test fun sanitizesNames() {
+        assertEquals("passwd", safeFileName("../../etc/passwd"))
+        assertEquals("a_b.txt", safeFileName("a:b.txt"))
+        assertEquals("file", safeFileName(".."))
+        val long = safeFileName("é".repeat(300) + ".mp4")
+        assertTrue(long.endsWith(".mp4") && long.toByteArray().size <= 200)
+    }
+
+    @Test fun hashesAndCopiesExactly() {
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            copyAndHash("abc".byteInputStream()).sha256,
+        )
+        val data = ByteArray(1_000_003) { (it % 251).toByte() }
+        val out = ByteArrayOutputStream()
+        assertEquals(data.size.toLong(), copyAndHash(data.inputStream(), out).size)
+        assertArrayEquals(data, out.toByteArray())
+    }
+
+    @Test fun speedUsesMeasuredBytes() {
+        val meter = SpeedMeter(0)
+        assertNull(meter.sample(1000, 10_000, 1000).etaSeconds)
+        val s = meter.sample(3000, 10_000, 3000)
+        assertEquals(1000.0, s.average, 0.001)
+        assertEquals(7L, s.etaSeconds)
+    }
+}

@@ -1,0 +1,408 @@
+package com.airlink.transfer
+
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.util.Log
+import com.airlink.core.Msg
+import com.airlink.core.Protocol
+import com.airlink.core.Speed
+import com.airlink.core.SpeedMeter
+import com.airlink.files.FileStore
+import com.airlink.files.Prepared
+import com.airlink.files.SourceFile
+import com.airlink.service.TransferService
+import com.google.android.gms.nearby.Nearby
+import com.google.android.gms.nearby.connection.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Offered, Transferring, Verifying, Done }
+
+data class Peer(val id: String, val name: String)
+
+data class UiState(
+    val phase: Phase = Phase.Idle,
+    val sending: Boolean = false,
+    val selected: List<SourceFile> = emptyList(),
+    val peers: List<Peer> = emptyList(),
+    val peerName: String = "",
+    val code: String = "",
+    val incoming: List<Msg.Item> = emptyList(),
+    val currentFile: String = "",
+    val bytes: Long = 0,
+    val total: Long = 0,
+    val speed: Speed? = null,
+    val verified: Int = 0,
+    val message: String = "",
+)
+
+/**
+ * One transfer session at a time. All Nearby callbacks and state changes run on the main thread;
+ * hashing and file copies run on Dispatchers.IO inside FileStore.
+ *
+ * Note: this MVP talks to Nearby directly. Extract a Transport interface before adding a second transport.
+ */
+class TransferController(private val context: Context) {
+    private val client = Nearby.getConnectionsClient(context)
+    private val store = FileStore(context)
+    private val strategy = Strategy.P2P_POINT_TO_POINT
+    private val serviceId = "com.airlink.transfer.v1"
+    private val deviceName = Build.MODEL.take(40)
+
+    private val _state = MutableStateFlow(UiState())
+    val state = _state.asStateFlow()
+
+    private var scope = newScope()
+    private var endpoint: String? = null
+    private var prepared: List<Prepared> = emptyList()
+    private var offer: Msg.Offer? = null
+    private val items = mutableMapOf<Int, Msg.Item>()
+    private val incomingFiles = mutableMapOf<Long, Payload>()
+    private val incomingIndex = mutableMapOf<Long, Int>()
+    private val arrived = mutableSetOf<Long>()
+    private var outgoingId: Long? = null
+    private var outgoingDescriptor: ParcelFileDescriptor? = null
+    private var outgoingIndex = 0
+    private var doneBytes = 0L
+    private var meter: SpeedMeter? = null
+    private var accepted = false
+
+    private fun newScope() = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val phase get() = _state.value.phase
+    private fun set(change: UiState.() -> UiState) = _state.update(change)
+
+    val busy get() = phase !in listOf(Phase.Idle, Phase.Discovering, Phase.Advertising, Phase.Done)
+
+    // ---- entry points from the UI ----
+
+    fun select(uris: List<Uri>) {
+        if (busy) return set { copy(message = "Finish or cancel the current transfer first.") }
+        reset()
+        if (uris.isEmpty()) return set { copy(phase = Phase.Done, message = "No readable files were shared.") }
+        if (uris.size > Protocol.MAX_FILES) {
+            return set { copy(phase = Phase.Done, message = "Choose ${Protocol.MAX_FILES} files or fewer.") }
+        }
+        set { copy(phase = Phase.Preparing, sending = true) }
+        scope.launch {
+            val files = uris.distinct().map { store.describe(it) }
+            set { copy(selected = files, total = files.sumOf { it.size ?: 0 }) }
+            discover()
+        }
+    }
+
+    fun discover() {
+        set { copy(phase = Phase.Discovering, sending = true, peers = emptyList(), message = "") }
+        client.stopDiscovery()
+        client.startDiscovery(serviceId, discovery, DiscoveryOptions.Builder().setStrategy(strategy).build())
+            .addOnFailureListener { set { copy(message = "Couldn't search. Check Bluetooth, Wi-Fi and permissions.") } }
+    }
+
+    fun receive() {
+        if (busy) return
+        reset()
+        set { copy(phase = Phase.Advertising, sending = false) }
+        client.startAdvertising(deviceName, serviceId, lifecycle, AdvertisingOptions.Builder().setStrategy(strategy).build())
+            .addOnFailureListener { set { copy(message = "Check Bluetooth, Wi-Fi and permissions, then try again.") } }
+    }
+
+    fun connect(peer: Peer) {
+        if (phase != Phase.Discovering) return
+        endpoint = peer.id
+        set { copy(phase = Phase.Connecting, peerName = peer.name) }
+        client.stopDiscovery()
+        client.requestConnection(deviceName, peer.id, lifecycle)
+            .addOnFailureListener { fail("Couldn't connect. Try again.", it) }
+    }
+
+    /** Both people confirm the same code before any file information is exchanged. */
+    fun confirmCode() {
+        val id = endpoint ?: return
+        if (phase != Phase.Confirm) return
+        set { copy(phase = Phase.Connecting) }
+        client.acceptConnection(id, payloads).addOnFailureListener { fail("Couldn't connect. Try again.", it) }
+    }
+
+    fun acceptOffer() {
+        val request = offer ?: return
+        if (phase != Phase.Offered) return
+        // Each file exists twice for a moment: the Nearby payload and the published copy.
+        val largest = items.values.maxOf { it.size }
+        if (!store.hasSpaceFor(request.totalBytes + largest)) {
+            send(Msg.Reject)
+            return finish("Not enough free storage for these files.")
+        }
+        accepted = true
+        startTransfer()
+        send(Msg.Accept)
+    }
+
+    fun rejectOffer() {
+        send(Msg.Reject)
+        finish("You declined the files.")
+    }
+
+    fun cancel() {
+        if (endpoint != null && busy) {
+            outgoingId?.let { client.cancelPayload(it) }
+            incomingFiles.keys.forEach { client.cancelPayload(it) }
+            send(Msg.Cancel)
+            finish("Transfer cancelled.")
+        } else {
+            reset()
+        }
+    }
+
+    /** Called when the app leaves the screen: never stay visible or searching in the background. */
+    fun pause() {
+        if (phase == Phase.Advertising) client.stopAdvertising()
+        if (phase == Phase.Discovering) client.stopDiscovery()
+    }
+
+    fun resume() {
+        if (phase == Phase.Advertising) receive()
+        if (phase == Phase.Discovering) discover()
+    }
+
+    fun reset() {
+        scope.cancel()
+        scope = newScope()
+        client.stopDiscovery()
+        client.stopAdvertising()
+        client.stopAllEndpoints()
+        release()
+        endpoint = null
+        _state.value = UiState()
+    }
+
+    private fun release() {
+        runCatching { outgoingDescriptor?.close() }
+        outgoingDescriptor = null
+        outgoingId = null
+        incomingFiles.values.forEach { p -> p.asFile()?.asUri()?.let(store::discard) }
+        incomingFiles.clear()
+        incomingIndex.clear()
+        arrived.clear()
+        items.clear()
+        prepared = emptyList()
+        offer = null
+        accepted = false
+        doneBytes = 0
+        meter = null
+        store.clearStaging()
+    }
+
+    /** Ends the session but keeps the result on screen. Disconnect is delayed so the last message is delivered. */
+    private fun finish(message: String) {
+        if (phase == Phase.Done) return
+        val id = endpoint
+        scope.cancel()
+        scope = newScope()
+        client.stopDiscovery()
+        client.stopAdvertising()
+        release()
+        set { copy(phase = Phase.Done, message = message) }
+        scope.launch {
+            delay(1000)
+            id?.let { client.disconnectFromEndpoint(it) }
+            endpoint = null
+        }
+    }
+
+    private fun fail(message: String, error: Throwable? = null) {
+        if (error != null) Log.w("AirLink", message, error)
+        finish(message)
+    }
+
+    private fun send(msg: Msg) {
+        endpoint?.let { client.sendPayload(it, Payload.fromBytes(Protocol.encode(msg))) }
+    }
+
+    private fun startTransfer() {
+        meter = SpeedMeter(SystemClock.elapsedRealtime())
+        set { copy(phase = Phase.Transferring) }
+    }
+
+    // ---- Nearby callbacks ----
+
+    private val discovery = object : EndpointDiscoveryCallback() {
+        override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) =
+            set { copy(peers = peers.filterNot { it.id == id } + Peer(id, info.endpointName)) }
+
+        override fun onEndpointLost(id: String) = set { copy(peers = peers.filterNot { it.id == id }) }
+    }
+
+    private val lifecycle = object : ConnectionLifecycleCallback() {
+        override fun onConnectionInitiated(id: String, info: ConnectionInfo) {
+            val expected = phase == Phase.Advertising || (phase == Phase.Connecting && id == endpoint)
+            if (!expected) {
+                client.rejectConnection(id)
+                return
+            }
+            endpoint = id
+            client.stopAdvertising()
+            set { copy(phase = Phase.Confirm, peerName = info.endpointName, code = info.authenticationDigits) }
+        }
+
+        override fun onConnectionResult(id: String, resolution: ConnectionResolution) {
+            if (id != endpoint || phase == Phase.Done) return
+            if (!resolution.status.isSuccess) return fail("The connection was declined or failed.")
+            runCatching { TransferService.start(context) }
+                .onFailure { Log.w("AirLink", "Foreground service not started", it) }
+            if (_state.value.sending) offerFiles() else set { copy(phase = Phase.AwaitingApproval) }
+        }
+
+        override fun onDisconnected(id: String) {
+            if (id == endpoint && phase != Phase.Done) fail("The connection was lost. Nothing partial was saved.")
+        }
+    }
+
+    private fun offerFiles() {
+        set { copy(phase = Phase.Preparing) }
+        scope.launch {
+            try {
+                prepared = _state.value.selected.map {
+                    set { copy(currentFile = it.name) }
+                    store.prepare(it)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                send(Msg.Cancel)
+                return@launch fail("A file couldn't be read. Share it again.", e)
+            }
+            val total = prepared.sumOf { it.size }
+            set { copy(phase = Phase.AwaitingApproval, total = total) }
+            send(Msg.Offer(prepared.size, total))
+            prepared.forEachIndexed { i, p ->
+                send(Msg.Item(i, p.source.name, p.source.mime, p.size, p.sha256))
+            }
+        }
+    }
+
+    private fun sendFile(index: Int) {
+        val file = prepared[index]
+        outgoingIndex = index
+        try {
+            val descriptor = store.openForSend(file)
+            outgoingDescriptor = descriptor
+            val payload = Payload.fromFile(descriptor)
+            outgoingId = payload.id
+            set { copy(phase = Phase.Transferring, currentFile = file.source.name) }
+            send(Msg.Sending(index, payload.id))
+            client.sendPayload(endpoint!!, payload).addOnFailureListener { fail("Couldn't send the file.", it) }
+        } catch (e: Exception) {
+            send(Msg.Cancel)
+            fail("A file couldn't be read. Share it again.", e)
+        }
+    }
+
+    private val payloads = object : PayloadCallback() {
+        override fun onPayloadReceived(id: String, payload: Payload) {
+            if (id != endpoint) return
+            when (payload.type) {
+                Payload.Type.BYTES -> payload.asBytes()?.let(Protocol::decode)?.let(::handle)
+                    ?: fail("The other device sent something AirLink can't read.")
+                Payload.Type.FILE -> {
+                    // Files are only allowed after the person has accepted the offer.
+                    if (accepted) incomingFiles[payload.id] = payload else client.cancelPayload(payload.id)
+                }
+                else -> client.cancelPayload(payload.id)
+            }
+        }
+
+        override fun onPayloadTransferUpdate(id: String, update: PayloadTransferUpdate) {
+            val pid = update.payloadId
+            val mine = pid == outgoingId
+            if (id != endpoint || phase == Phase.Done || (!mine && pid !in incomingFiles)) return
+            when (update.status) {
+                PayloadTransferUpdate.Status.IN_PROGRESS -> progress(update.bytesTransferred)
+                PayloadTransferUpdate.Status.SUCCESS -> {
+                    if (mine) {
+                        progress(prepared[outgoingIndex].size)
+                        set { copy(phase = Phase.Verifying) }
+                    } else {
+                        arrived += pid
+                        verify(pid)
+                    }
+                }
+                else -> fail("The file transfer was interrupted. Nothing partial was saved.")
+            }
+        }
+    }
+
+    private fun progress(current: Long) {
+        val bytes = doneBytes + current
+        val speed = meter?.sample(bytes, _state.value.total, SystemClock.elapsedRealtime())
+        set { copy(bytes = bytes, speed = speed) }
+    }
+
+    private fun handle(msg: Msg) {
+        val sending = _state.value.sending
+        when {
+            msg is Msg.Cancel -> finish("The other device cancelled.")
+            !sending && msg is Msg.Offer && offer == null && phase == Phase.AwaitingApproval -> offer = msg
+            !sending && msg is Msg.Item && phase == Phase.AwaitingApproval -> addItem(msg)
+            !sending && msg is Msg.Sending && accepted && msg.index in items -> {
+                incomingIndex[msg.payloadId] = msg.index
+                set { copy(phase = Phase.Transferring, currentFile = items.getValue(msg.index).name) }
+                verify(msg.payloadId)
+            }
+            sending && msg is Msg.Accept && phase == Phase.AwaitingApproval && prepared.isNotEmpty() -> {
+                startTransfer()
+                sendFile(0)
+            }
+            sending && msg is Msg.Reject -> finish("The receiver declined, or doesn't have enough space.")
+            sending && msg is Msg.Result && msg.index == outgoingIndex && outgoingId != null -> {
+                if (!msg.ok) return fail("Verification failed on the receiver. The file was not saved.")
+                runCatching { outgoingDescriptor?.close() }
+                outgoingId = null
+                doneBytes += prepared[msg.index].size
+                set { copy(verified = verified + 1, bytes = doneBytes) }
+                if (msg.index + 1 < prepared.size) sendFile(msg.index + 1)
+                else finish("Sent and verified ${prepared.size} file(s).")
+            }
+        }
+    }
+
+    private fun addItem(item: Msg.Item) {
+        val request = offer ?: return
+        if (item.index >= request.count) return
+        items[item.index] = item
+        if (items.size < request.count) return
+        if (items.values.sumOf { it.size } != request.totalBytes) return fail("The file list was inconsistent.")
+        set { copy(phase = Phase.Offered, incoming = items.toSortedMap().values.toList(), total = request.totalBytes) }
+    }
+
+    /** Runs once both the payload and its Sending message are in, whichever comes first. */
+    private fun verify(pid: Long) {
+        val index = incomingIndex[pid] ?: return
+        if (pid !in arrived) return
+        val uri = incomingFiles.remove(pid)?.asFile()?.asUri() ?: return fail("The received file was missing.")
+        incomingIndex.remove(pid)
+        arrived.remove(pid)
+        val item = items.getValue(index)
+        set { copy(phase = Phase.Verifying) }
+        scope.launch {
+            val ok = try {
+                store.verifyAndPublish(uri, item)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("AirLink", "Save failed", e)
+                false
+            }
+            send(Msg.Result(index, ok))
+            if (!ok) return@launch fail("A file failed verification or couldn't be saved. It was discarded.")
+            doneBytes += item.size
+            set { copy(verified = verified + 1, bytes = doneBytes) }
+            if (_state.value.verified == items.size) {
+                finish("Received and verified ${items.size} file(s) in Downloads/AirLink.")
+            }
+        }
+    }
+}

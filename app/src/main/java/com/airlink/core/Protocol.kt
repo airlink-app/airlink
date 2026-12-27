@@ -1,0 +1,123 @@
+package com.airlink.core
+
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.security.MessageDigest
+
+/** Control messages sent as Nearby BYTES payloads. No Android dependencies, so it is unit tested on the JVM. */
+sealed interface Msg {
+    data class Offer(val count: Int, val totalBytes: Long) : Msg
+    data class Item(val index: Int, val name: String, val mime: String, val size: Long, val sha256: String) : Msg
+    data object Accept : Msg
+    data object Reject : Msg
+    data class Sending(val index: Int, val payloadId: Long) : Msg
+    data class Result(val index: Int, val ok: Boolean) : Msg
+    data object Cancel : Msg
+}
+
+object Protocol {
+    private const val VERSION = 1
+    const val MAX_FILES = 500
+    private val SHA = Regex("[0-9a-f]{64}")
+
+    fun encode(msg: Msg): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        DataOutputStream(bytes).use { o ->
+            o.writeByte(VERSION)
+            when (msg) {
+                is Msg.Offer -> { o.writeByte(1); o.writeInt(msg.count); o.writeLong(msg.totalBytes) }
+                is Msg.Item -> {
+                    o.writeByte(2); o.writeInt(msg.index); o.writeUTF(msg.name); o.writeUTF(msg.mime)
+                    o.writeLong(msg.size); o.writeUTF(msg.sha256)
+                }
+                Msg.Accept -> o.writeByte(3)
+                Msg.Reject -> o.writeByte(4)
+                is Msg.Sending -> { o.writeByte(5); o.writeInt(msg.index); o.writeLong(msg.payloadId) }
+                is Msg.Result -> { o.writeByte(6); o.writeInt(msg.index); o.writeBoolean(msg.ok) }
+                Msg.Cancel -> o.writeByte(7)
+            }
+        }
+        return bytes.toByteArray()
+    }
+
+    /** Returns null for anything malformed or out of range: peer input is untrusted. */
+    fun decode(data: ByteArray): Msg? = runCatching {
+        val i = DataInputStream(ByteArrayInputStream(data))
+        require(i.readByte().toInt() == VERSION)
+        val msg = when (i.readByte().toInt()) {
+            1 -> Msg.Offer(i.readInt(), i.readLong()).also { require(it.count in 1..MAX_FILES && it.totalBytes >= 0) }
+            2 -> Msg.Item(i.readInt(), i.readUTF(), i.readUTF(), i.readLong(), i.readUTF()).also {
+                require(it.index in 0 until MAX_FILES && it.size >= 0 && SHA.matches(it.sha256))
+            }
+            3 -> Msg.Accept
+            4 -> Msg.Reject
+            5 -> Msg.Sending(i.readInt(), i.readLong())
+            6 -> Msg.Result(i.readInt(), i.readBoolean())
+            7 -> Msg.Cancel
+            else -> error("unknown type")
+        }
+        require(i.read() == -1)
+        msg
+    }.getOrNull()
+}
+
+/** Removes path parts and characters that storage rejects, keeping the extension. */
+fun safeFileName(raw: String): String {
+    val base = raw.substringAfterLast('/').substringAfterLast('\\')
+        .map { if (it.isISOControl() || it in "<>:\"|?*") '_' else it }
+        .joinToString("").trim().trimStart('.')
+    if (base.isEmpty()) return "file"
+    val dot = base.lastIndexOf('.')
+    val ext = if (dot > 0 && base.length - dot <= 16) base.substring(dot) else ""
+    var stem = base.removeSuffix(ext)
+    while (stem.isNotEmpty() && (stem + ext).toByteArray().size > 200) stem = stem.dropLast(1)
+    // Do not leave half of a surrogate pair behind.
+    if (stem.isNotEmpty() && stem.last().isHighSurrogate()) stem = stem.dropLast(1)
+    return stem.ifEmpty { "file" } + ext
+}
+
+data class Digest(val size: Long, val sha256: String)
+
+/** Streams with a fixed buffer, hashing while optionally copying. Large files never sit in RAM. */
+fun copyAndHash(input: InputStream, output: OutputStream? = null, checkActive: () -> Unit = {}): Digest {
+    val md = MessageDigest.getInstance("SHA-256")
+    val buffer = ByteArray(256 * 1024)
+    var total = 0L
+    while (true) {
+        checkActive()
+        val n = input.read(buffer)
+        if (n < 0) break
+        md.update(buffer, 0, n)
+        output?.write(buffer, 0, n)
+        total += n
+    }
+    output?.flush()
+    return Digest(total, md.digest().joinToString("") { "%02x".format(it) })
+}
+
+data class Speed(val current: Double, val average: Double, val etaSeconds: Long?)
+
+/** Speeds come only from measured byte counts. Current speed is exponentially smoothed. */
+class SpeedMeter(private val startMs: Long) {
+    private var lastMs = startMs
+    private var lastBytes = 0L
+    private var current = 0.0
+
+    fun sample(bytes: Long, totalBytes: Long, nowMs: Long): Speed {
+        val dt = nowMs - lastMs
+        if (dt >= 500) {
+            val instant = (bytes - lastBytes) * 1000.0 / dt
+            current = if (current == 0.0) instant else 0.7 * current + 0.3 * instant
+            lastMs = nowMs
+            lastBytes = bytes
+        }
+        val elapsed = nowMs - startMs
+        val average = if (elapsed > 0) bytes * 1000.0 / elapsed else 0.0
+        val eta = if (elapsed >= 2000 && current > 0) ((totalBytes - bytes) / current).toLong() else null
+        return Speed(current, average, eta)
+    }
+}
