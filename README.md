@@ -7,10 +7,10 @@ Offline file sharing between Android 10+ phones with Google Play services, using
 | Item | State |
 |---|---|
 | Protocol, filename safety, SHA-256, speed maths | Implemented, 5 JVM tests passed |
-| Discovery, code confirmation, accept/reject, file transfer | Written, **never compiled or run** |
-| Share menu (single and multiple), file picker | Written, **never compiled or run** |
-| Verified save to Downloads/AirLink, progress, foreground notification | Written, **never compiled or run** |
-| APK | **Not built**: Android SDK and Google Maven were unreachable |
+| Discovery, code confirmation, accept/reject, file transfer | Written, Compiles; **not tested on a phone** |
+| Share menu (single and multiple), file picker | Written, Compiles; **not tested on a phone** |
+| Verified save to Downloads/AirLink, progress, foreground notification | Written, Compiles; **not tested on a phone** |
+| Debug APK | Built by GitHub Actions (run 52135496022) |
 
 ## Not implemented yet
 QR pairing, trusted devices, history, settings, custom destination, custom device name, retry button,
