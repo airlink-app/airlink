@@ -51,3 +51,12 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
   phones already saved each other. The receiver still taps Accept every time.
 - Both phones need 0.2.0. It does not connect to 0.1.0.
 - Built and unit tested by CI only; test on two phones.
+
+## New in 0.3.0
+- Quick settings and Share open a see-through pop-up. The app itself holds settings only.
+- Speed: fastest-link mode, waits briefly for the Wi-Fi upgrade, and hashes while sending instead of before.
+- Radios: Android doesn't let current apps switch Wi-Fi or Bluetooth silently, so the pop-up asks, and
+  turning AirLink off leaves both as they are.
+- Configurable on-time (1, 3, 5 or 10 minutes).
+- Font: Inter (SIL Open Font License).
+- Both phones need 0.3.0. Speeds have not been benchmarked.

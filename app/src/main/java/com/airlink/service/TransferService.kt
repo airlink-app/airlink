@@ -12,6 +12,7 @@ import android.os.IBinder
 import com.airlink.AirLinkApp
 import com.airlink.transfer.Phase
 import com.airlink.transfer.UiState
+import com.airlink.ui.PanelActivity
 import kotlinx.coroutines.*
 
 /** Keeps the process in the foreground while a connected session is running. */
@@ -55,6 +56,9 @@ class TransferService : Service() {
             .setProgress(100, percent, state.total == 0L)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
+            .setContentIntent(
+                PendingIntent.getActivity(this, 1, Intent(this, PanelActivity::class.java), PendingIntent.FLAG_IMMUTABLE),
+            )
             .addAction(Notification.Action.Builder(null, "Cancel", cancel).build())
             .build()
     }

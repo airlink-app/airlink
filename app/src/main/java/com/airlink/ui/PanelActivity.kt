@@ -1,0 +1,200 @@
+package com.airlink.ui
+
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.Intent
+import android.location.LocationManager
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.SystemBarStyle
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.lifecycleScope
+import com.airlink.AirLinkApp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/** The see-through pop-up opened by the quick settings button and the Share menu. */
+class PanelActivity : ComponentActivity() {
+    private val controller get() = (application as AirLinkApp).controller
+
+    private var bluetoothOn by mutableStateOf(false)
+    private var wifiOn by mutableStateOf(false)
+    private var ready by mutableStateOf(false)
+    private var secondsLeft by mutableStateOf(0L)
+    private var deadline = 0L
+    private var granted = false
+    private var shared: List<Uri>? = null
+
+    private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        granted = required().all { checkSelfPermission(it) == 0 }
+        if (granted) {
+            promptRadios()
+        } else {
+            toast("AirLink needs the Nearby devices permission.")
+            close()
+        }
+    }
+
+    private val enableBluetooth = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        refreshRadios()
+        if (bluetoothOn) promptWifi()
+    }
+
+    private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        extend()
+        if (uris.isNotEmpty()) controller.select(uris)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val bars = SystemBarStyle.light(0, 0)
+        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+        var blurred = false
+        if (Build.VERSION.SDK_INT >= 31 && getSystemService(WindowManager::class.java).isCrossWindowBlurEnabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND)
+            window.attributes = window.attributes.apply { blurBehindRadius = 80 }
+            blurred = true
+        }
+        setContent {
+            PanelScreen(
+                controller = controller,
+                blurred = blurred,
+                ready = ready,
+                bluetoothOn = bluetoothOn,
+                wifiOn = wifiOn,
+                secondsLeft = secondsLeft,
+                onBluetooth = ::promptBluetooth,
+                onWifi = ::promptWifi,
+                onSend = { extend(); picker.launch(arrayOf("*/*")) },
+                onReceive = { extend(); controller.receive() },
+                onClose = ::close,
+            )
+        }
+        if (savedInstanceState == null) readShare(intent)
+        extend()
+        watch()
+        permissions.launch(wanted())
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extend()
+        readShare(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        controller.resume()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) controller.pause()
+        super.onStop()
+    }
+
+    /** Follows the radios, hands over shared files once ready, and switches AirLink off on time. */
+    private fun watch() = lifecycleScope.launch {
+        while (true) {
+            refreshRadios()
+            val on = granted && bluetoothOn && wifiOn && locationOn()
+            if (on && !ready) {
+                delay(1200) // the radios need a moment after switching on
+                ready = true
+            } else if (!on) {
+                ready = false
+            }
+            val files = shared
+            if (ready && files != null && !controller.busy) {
+                shared = null
+                controller.select(files)
+            }
+            if (controller.busy) extend()
+            secondsLeft = ((deadline - SystemClock.elapsedRealtime()) / 1000).coerceAtLeast(0)
+            if (secondsLeft == 0L) close()
+            delay(500)
+        }
+    }
+
+    private fun extend() {
+        deadline = SystemClock.elapsedRealtime() + controller.people.onMinutes * 60_000L
+    }
+
+    private fun close() {
+        controller.reset()
+        finishAndRemoveTask()
+    }
+
+    private fun refreshRadios() {
+        bluetoothOn = runCatching {
+            getSystemService(BluetoothManager::class.java).adapter?.isEnabled == true
+        }.getOrDefault(false)
+        wifiOn = applicationContext.getSystemService(WifiManager::class.java).isWifiEnabled
+    }
+
+    private fun locationOn() =
+        Build.VERSION.SDK_INT > 32 || getSystemService(LocationManager::class.java).isLocationEnabled
+
+    // Android doesn't let apps switch radios silently, so ask with the system's one-tap prompts.
+    private fun promptRadios() {
+        refreshRadios()
+        if (!bluetoothOn) promptBluetooth() else promptWifi()
+        if (!locationOn()) startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+    }
+
+    private fun promptBluetooth() {
+        if (!granted) return permissions.launch(wanted())
+        enableBluetooth.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+    }
+
+    private fun promptWifi() {
+        if (!wifiOn) startActivity(Intent(Settings.Panel.ACTION_WIFI))
+    }
+
+    private fun readShare(intent: Intent) {
+        if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
+        if (controller.busy) return toast("Finish the current transfer first.")
+        controller.reset()
+        // Read both EXTRA_STREAM and ClipData; distinct() removes the duplicates.
+        val uris = buildList {
+            if (intent.action == Intent.ACTION_SEND) {
+                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let(::add)
+            } else {
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let(::addAll)
+            }
+            intent.clipData?.let { clip -> repeat(clip.itemCount) { i -> clip.getItemAt(i).uri?.let(::add) } }
+        }.filter { it.scheme == "content" && it.authority?.startsWith(packageName) != true }.distinct()
+        if (uris.isEmpty()) toast("No readable files were shared.") else shared = uris
+    }
+
+    private fun required(): List<String> = buildList {
+        if (Build.VERSION.SDK_INT >= 31) {
+            add(Manifest.permission.BLUETOOTH_ADVERTISE)
+            add(Manifest.permission.BLUETOOTH_CONNECT)
+            add(Manifest.permission.BLUETOOTH_SCAN)
+        }
+        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        if (Build.VERSION.SDK_INT <= 32) add(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+
+    private fun wanted() = (required() + buildList {
+        if (Build.VERSION.SDK_INT <= 32) add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+    }).toTypedArray()
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+}

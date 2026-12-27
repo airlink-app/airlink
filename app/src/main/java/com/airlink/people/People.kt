@@ -63,6 +63,10 @@ class People(private val context: Context) {
     private val _paired = MutableStateFlow(load())
     val paired = _paired.asStateFlow()
 
+    var onMinutes: Int
+        get() = prefs.getInt("minutes", 3)
+        set(value) = prefs.edit().putInt("minutes", value).apply()
+
     fun rename(name: String) {
         val clean = name.replace("|", "").take(30)
         _profile.value = Person("me", clean, _profile.value.avatar)

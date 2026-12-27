@@ -21,8 +21,8 @@ import java.util.UUID
 
 data class SourceFile(val uri: Uri, val name: String, val mime: String, val size: Long?)
 
-/** A file hashed and ready to send. [staged] is set only when the source could not be read by descriptor. */
-data class Prepared(val source: SourceFile, val size: Long, val sha256: String, val staged: File?)
+/** A file ready to send. [staged] is set only when the source could not be read by descriptor. */
+data class Prepared(val source: SourceFile, val size: Long, val staged: File?)
 
 class FileStore(private val context: Context) {
     private val resolver = context.contentResolver
@@ -46,22 +46,31 @@ class FileStore(private val context: Context) {
         SourceFile(uri, finalName, mime, size)
     }
 
+    /** Only looks up the size, so sending can start without reading the file first. */
     suspend fun prepare(source: SourceFile): Prepared = withContext(Dispatchers.IO) {
-        val seekableSize = resolver.openFileDescriptor(source.uri, "r")?.use { it.statSize }
+        val size = resolver.openFileDescriptor(source.uri, "r")?.use { it.statSize }
             ?: throw IOException("Cannot open file")
+        if (size >= 0) return@withContext Prepared(source, size, null)
         // Pipes and some cloud providers report no size. Copy those once so Nearby gets a real file.
-        val staged = if (seekableSize < 0) File(context.cacheDir, "send-${UUID.randomUUID()}") else null
+        val staged = File(context.cacheDir, "send-${UUID.randomUUID()}")
         val job = coroutineContext
         try {
-            val digest = resolver.openInputStream(source.uri)?.use { input ->
-                if (staged == null) copyAndHash(input) { job.ensureActive() }
-                else staged.outputStream().use { copyAndHash(input, it) { job.ensureActive() } }
+            val copy = resolver.openInputStream(source.uri)?.use { input ->
+                staged.outputStream().use { copyAndHash(input, it) { job.ensureActive() } }
             } ?: throw IOException("Cannot read file")
-            Prepared(source, digest.size, digest.sha256, staged)
+            Prepared(source, copy.size, staged)
         } catch (e: Throwable) {
-            staged?.delete()
+            staged.delete()
             throw e
         }
+    }
+
+    /** Runs alongside the transfer. */
+    suspend fun hash(file: Prepared): String = withContext(Dispatchers.IO) {
+        val job = coroutineContext
+        val input = file.staged?.inputStream() ?: resolver.openInputStream(file.source.uri)
+            ?: throw IOException("Cannot read file")
+        input.use { stream -> copyAndHash(stream) { job.ensureActive() }.sha256 }
     }
 
     fun openForSend(file: Prepared): ParcelFileDescriptor =
@@ -76,7 +85,7 @@ class FileStore(private val context: Context) {
      * Copies the received payload into a hidden (pending) entry in Downloads/AirLink and publishes it
      * only if size and SHA-256 match. MediaStore renames duplicates, so nothing is overwritten.
      */
-    suspend fun verifyAndPublish(payload: Uri, expected: Msg.Item): Boolean = withContext(Dispatchers.IO) {
+    suspend fun verifyAndPublish(payload: Uri, expected: Msg.Item, sha256: String): Boolean = withContext(Dispatchers.IO) {
         val name = safeFileName(expected.name)
         val mime = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
@@ -94,7 +103,7 @@ class FileStore(private val context: Context) {
                 val digest = resolver.openInputStream(payload)!!.use { input ->
                     resolver.openOutputStream(target)!!.use { copyAndHash(input, it) { job.ensureActive() } }
                 }
-                if (digest.size == expected.size && digest.sha256 == expected.sha256) {
+                if (digest.size == expected.size && digest.sha256 == sha256) {
                     val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                     published = resolver.update(target, done, null, null) == 1
                 }

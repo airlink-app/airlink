@@ -24,6 +24,7 @@ import com.google.android.gms.nearby.connection.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 
 enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Offered, Transferring, Verifying, Done }
@@ -45,6 +46,7 @@ data class UiState(
     val verified: Int = 0,
     val message: String = "",
     val success: Boolean = false,
+    val link: String = "",
     val peerAvatar: ByteArray? = null,
 )
 
@@ -69,6 +71,9 @@ class TransferController(private val context: Context) {
     private var iConfirmed = false
     private var peerConfirmed = false
     private var proceeded = false
+    private val hashes = mutableMapOf<Int, String>()
+    private val quality = MutableStateFlow(0)
+    private var starting = false
 
     private val _state = MutableStateFlow(UiState())
     val state = _state.asStateFlow()
@@ -122,7 +127,8 @@ class TransferController(private val context: Context) {
         if (busy) return
         reset()
         set { copy(phase = Phase.Advertising, sending = false) }
-        client.startAdvertising(advertisedName, serviceId, lifecycle, AdvertisingOptions.Builder().setStrategy(strategy).build())
+        client.startAdvertising(advertisedName, serviceId, lifecycle, AdvertisingOptions.Builder()
+            .setStrategy(strategy).setConnectionType(ConnectionType.DISRUPTIVE).build())
             .addOnFailureListener { set { copy(message = "Check Bluetooth, Wi-Fi and permissions, then try again.") } }
     }
 
@@ -131,7 +137,10 @@ class TransferController(private val context: Context) {
         endpoint = peer.id
         set { copy(phase = Phase.Connecting, peerName = peer.name) }
         client.stopDiscovery()
-        client.requestConnection(advertisedName, peer.id, lifecycle)
+        client.requestConnection(
+            advertisedName, peer.id, lifecycle,
+            ConnectionOptions.Builder().setConnectionType(ConnectionType.DISRUPTIVE).build(),
+        )
             .addOnFailureListener { fail("Couldn't connect. Try again.", it) }
     }
 
@@ -237,6 +246,9 @@ class TransferController(private val context: Context) {
         iConfirmed = false
         peerConfirmed = false
         proceeded = false
+        hashes.clear()
+        quality.value = 0
+        starting = false
     }
 
     /** Ends the session but keeps the result on screen. Disconnect is delayed so the last message is delivered. */
@@ -310,6 +322,17 @@ class TransferController(private val context: Context) {
             send(Msg.Hello(me.name, identity.publicKey, signature, me.avatar ?: ByteArray(0)))
         }
 
+        override fun onBandwidthChanged(id: String, info: BandwidthInfo) {
+            if (id != endpoint) return
+            quality.value = info.quality
+            val link = when (info.quality) {
+                BandwidthInfo.Quality.HIGH -> "Fast Wi-Fi link"
+                BandwidthInfo.Quality.MEDIUM -> "Medium speed link"
+                else -> "Slow link. Check that Wi-Fi is on for both phones."
+            }
+            set { copy(link = link) }
+        }
+
         override fun onDisconnected(id: String) {
             if (id == endpoint && phase != Phase.Done) fail("The connection was lost. Nothing partial was saved.")
         }
@@ -333,7 +356,7 @@ class TransferController(private val context: Context) {
             set { copy(phase = Phase.AwaitingApproval, total = total) }
             send(Msg.Offer(prepared.size, total))
             prepared.forEachIndexed { i, p ->
-                send(Msg.Item(i, p.source.name, p.source.mime, p.size, p.sha256))
+                send(Msg.Item(i, p.source.name, p.source.mime, p.size))
             }
         }
     }
@@ -349,6 +372,16 @@ class TransferController(private val context: Context) {
             set { copy(phase = Phase.Transferring, currentFile = file.source.name) }
             send(Msg.Sending(index, payload.id))
             client.sendPayload(endpoint!!, payload).addOnFailureListener { fail("Couldn't send the file.", it) }
+            scope.launch {
+                try {
+                    send(Msg.Hash(index, store.hash(file)))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    send(Msg.Cancel)
+                    fail("A file couldn't be read. Share it again.", e)
+                }
+            }
         } catch (e: Exception) {
             send(Msg.Cancel)
             fail("A file couldn't be read. Share it again.", e)
@@ -418,9 +451,18 @@ class TransferController(private val context: Context) {
                 set { copy(phase = Phase.Transferring, currentFile = items.getValue(msg.index).name) }
                 verify(msg.payloadId)
             }
-            sending && msg is Msg.Accept && phase == Phase.AwaitingApproval && prepared.isNotEmpty() -> {
-                startTransfer()
-                sendFile(0)
+            sending && msg is Msg.Accept && phase == Phase.AwaitingApproval && prepared.isNotEmpty() && !starting -> {
+                starting = true
+                scope.launch {
+                    // Give the Wi-Fi upgrade a moment so the first file doesn't crawl over Bluetooth.
+                    withTimeoutOrNull(6000) { quality.first { it == BandwidthInfo.Quality.HIGH } }
+                    startTransfer()
+                    sendFile(0)
+                }
+            }
+            !sending && msg is Msg.Hash && accepted && msg.index in items -> {
+                hashes[msg.index] = msg.sha256
+                incomingIndex.filterValues { it == msg.index }.keys.toList().forEach(::verify)
             }
             sending && msg is Msg.Reject -> finish("The receiver declined, or doesn't have enough space.")
             sending && msg is Msg.Result && msg.index == outgoingIndex && outgoingId != null -> {
@@ -448,6 +490,7 @@ class TransferController(private val context: Context) {
     private fun verify(pid: Long) {
         val index = incomingIndex[pid] ?: return
         if (pid !in arrived) return
+        val sha = hashes[index] ?: return
         val uri = incomingFiles.remove(pid)?.asFile()?.asUri() ?: return fail("The received file was missing.")
         incomingIndex.remove(pid)
         arrived.remove(pid)
@@ -455,7 +498,7 @@ class TransferController(private val context: Context) {
         set { copy(phase = Phase.Verifying) }
         scope.launch {
             val ok = try {
-                store.verifyAndPublish(uri, item)
+                store.verifyAndPublish(uri, item, sha)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

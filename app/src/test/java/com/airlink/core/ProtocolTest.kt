@@ -12,7 +12,7 @@ class ProtocolTest {
 
     @Test fun messagesRoundTrip() {
         listOf(
-            Msg.Offer(2, 5_000_000_000L), Msg.Item(1, "été 📷.jpg", "image/jpeg", 42, sha),
+            Msg.Offer(2, 5_000_000_000L), Msg.Item(1, "été 📷.jpg", "image/jpeg", 42), Msg.Hash(1, sha),
             Msg.Accept, Msg.Reject, Msg.Sending(0, -99L), Msg.Result(3, false), Msg.Cancel,
         ).forEach { assertEquals(it, Protocol.decode(Protocol.encode(it))) }
     }
@@ -22,8 +22,8 @@ class ProtocolTest {
         assertNull(Protocol.decode(byteArrayOf(9, 3)))
         assertNull(Protocol.decode(Protocol.encode(Msg.Accept) + 0))
         assertNull(Protocol.decode(Protocol.encode(Msg.Offer(0, 1))))
-        assertNull(Protocol.decode(Protocol.encode(Msg.Item(0, "a", "b", -1, sha))))
-        assertNull(Protocol.decode(Protocol.encode(Msg.Item(0, "a", "b", 1, "nothex"))))
+        assertNull(Protocol.decode(Protocol.encode(Msg.Item(0, "a", "b", -1))))
+        assertNull(Protocol.decode(Protocol.encode(Msg.Hash(0, "nothex"))))
     }
 
     @Test fun helloRoundTripsAndSignatureIsBoundToConnection() {

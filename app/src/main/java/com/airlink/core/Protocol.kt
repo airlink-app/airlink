@@ -14,7 +14,8 @@ import java.security.spec.X509EncodedKeySpec
 /** Control messages sent as Nearby BYTES payloads. No Android dependencies, so it is unit tested on the JVM. */
 sealed interface Msg {
     data class Offer(val count: Int, val totalBytes: Long) : Msg
-    data class Item(val index: Int, val name: String, val mime: String, val size: Long, val sha256: String) : Msg
+    data class Item(val index: Int, val name: String, val mime: String, val size: Long) : Msg
+    data class Hash(val index: Int, val sha256: String) : Msg
     data object Accept : Msg
     data object Reject : Msg
     data class Sending(val index: Int, val payloadId: Long) : Msg
@@ -26,7 +27,7 @@ sealed interface Msg {
 }
 
 object Protocol {
-    private const val VERSION = 2
+    private const val VERSION = 3
     const val MAX_FILES = 500
     private val SHA = Regex("[0-9a-f]{64}")
 
@@ -47,7 +48,7 @@ object Protocol {
                 is Msg.Offer -> { o.writeByte(1); o.writeInt(msg.count); o.writeLong(msg.totalBytes) }
                 is Msg.Item -> {
                     o.writeByte(2); o.writeInt(msg.index); o.writeUTF(msg.name); o.writeUTF(msg.mime)
-                    o.writeLong(msg.size); o.writeUTF(msg.sha256)
+                    o.writeLong(msg.size)
                 }
                 Msg.Accept -> o.writeByte(3)
                 Msg.Reject -> o.writeByte(4)
@@ -60,6 +61,7 @@ object Protocol {
                 }
                 is Msg.Trust -> { o.writeByte(9); o.writeBoolean(msg.known) }
                 Msg.Confirm -> o.writeByte(10)
+                is Msg.Hash -> { o.writeByte(11); o.writeInt(msg.index); o.writeUTF(msg.sha256) }
             }
         }
         return bytes.toByteArray()
@@ -71,8 +73,8 @@ object Protocol {
         require(i.readByte().toInt() == VERSION)
         val msg = when (i.readByte().toInt()) {
             1 -> Msg.Offer(i.readInt(), i.readLong()).also { require(it.count in 1..MAX_FILES && it.totalBytes >= 0) }
-            2 -> Msg.Item(i.readInt(), i.readUTF(), i.readUTF(), i.readLong(), i.readUTF()).also {
-                require(it.index in 0 until MAX_FILES && it.size >= 0 && SHA.matches(it.sha256))
+            2 -> Msg.Item(i.readInt(), i.readUTF(), i.readUTF(), i.readLong()).also {
+                require(it.index in 0 until MAX_FILES && it.size >= 0)
             }
             3 -> Msg.Accept
             4 -> Msg.Reject
@@ -82,6 +84,7 @@ object Protocol {
             8 -> Msg.Hello(i.readUTF().take(30), i.readBlock(200), i.readBlock(200), i.readBlock(MAX_AVATAR))
             9 -> Msg.Trust(i.readBoolean())
             10 -> Msg.Confirm
+            11 -> Msg.Hash(i.readInt(), i.readUTF()).also { require(SHA.matches(it.sha256)) }
             else -> error("unknown type")
         }
         require(i.read() == -1)

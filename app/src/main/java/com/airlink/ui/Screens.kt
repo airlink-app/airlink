@@ -4,11 +4,11 @@ import android.graphics.BitmapFactory
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.*
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -32,7 +32,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -40,6 +43,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.airlink.R
 import com.airlink.people.Person
 import com.airlink.transfer.Peer
 import com.airlink.transfer.Phase
@@ -50,23 +54,45 @@ private val Ink = Color(0xFF111318)
 private val Muted = Color(0xFF6B7080)
 private val Blue = Color(0xFF0A7AFF)
 
-private enum class Screen { Home, Profile, Nearby, Visible, Code, Request, Working, Done }
+private val Inter = FontFamily(
+    Font(R.font.inter_regular, FontWeight.Normal),
+    Font(R.font.inter_medium, FontWeight.Medium),
+    Font(R.font.inter_semibold, FontWeight.SemiBold),
+)
+
+/** How see-through panels are. Raised when the phone can't blur what is behind them. */
+private val LocalClarity = staticCompositionLocalOf { 0.55f }
 
 @Composable
-fun AirLinkScreen(
+private fun AirLinkTheme(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = lightColorScheme(primary = Blue, onSurface = Ink)) {
+        ProvideTextStyle(TextStyle(fontFamily = Inter), content)
+    }
+}
+
+private enum class Screen { Setup, Choose, Nearby, Visible, Code, Request, Working, Done }
+
+/** The pop-up shown over whatever is on screen. */
+@Composable
+fun PanelScreen(
     controller: TransferController,
+    blurred: Boolean,
+    ready: Boolean,
+    bluetoothOn: Boolean,
+    wifiOn: Boolean,
+    secondsLeft: Long,
+    onBluetooth: () -> Unit,
+    onWifi: () -> Unit,
     onSend: () -> Unit,
     onReceive: () -> Unit,
-    onPhoto: () -> Unit,
-    onAddTile: () -> Unit,
+    onClose: () -> Unit,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val me by controller.people.profile.collectAsStateWithLifecycle()
     val paired by controller.people.paired.collectAsStateWithLifecycle()
-    var editing by rememberSaveable { mutableStateOf(false) }
 
     val screen = when (state.phase) {
-        Phase.Idle -> if (editing) Screen.Profile else Screen.Home
+        Phase.Idle -> if (ready) Screen.Choose else Screen.Setup
         Phase.Discovering -> Screen.Nearby
         Phase.Advertising -> Screen.Visible
         Phase.Confirm -> Screen.Code
@@ -74,34 +100,57 @@ fun AirLinkScreen(
         Phase.Done -> Screen.Done
         else -> Screen.Working
     }
+    val idle = screen == Screen.Setup || screen == Screen.Choose || screen == Screen.Done
 
-    MaterialTheme(colorScheme = lightColorScheme(primary = Blue, onSurface = Ink)) {
-        Backdrop {
-            BackHandler(enabled = screen != Screen.Home) {
-                if (screen == Screen.Profile) editing = false else controller.cancel()
-            }
-            AnimatedContent(
-                targetState = screen,
-                transitionSpec = {
-                    (fadeIn(tween(280)) + scaleIn(initialScale = 0.96f, animationSpec = spring(0.8f, 380f)) +
-                        slideInVertically { it / 24 }) togetherWith fadeOut(tween(160))
-                },
-                label = "screen",
-            ) { target ->
+    AirLinkTheme {
+        CompositionLocalProvider(LocalClarity provides if (blurred) 0.55f else 0.94f) {
+            BackHandler { if (idle) onClose() else controller.cancel() }
+            val rise = remember { Animatable(1f) }
+            LaunchedEffect(Unit) { rise.animateTo(0f, spring(0.78f, 320f)) }
+            Box(
+                Modifier.fillMaxSize()
+                    // Tapping outside closes only when nothing is in progress.
+                    .clickable(remember { MutableInteractionSource() }, indication = null) { if (idle) onClose() }
+                    .safeDrawingPadding().padding(12.dp),
+                contentAlignment = Alignment.BottomCenter,
+            ) {
                 Column(
-                    Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
+                    Modifier.fillMaxWidth().heightIn(max = 620.dp)
+                        .graphicsLayer { translationY = rise.value * size.height }
+                        .frosted(RoundedCornerShape(40.dp), LocalClarity.current)
+                        .clickable(remember { MutableInteractionSource() }, indication = null) {}
+                        .animateContentSize(spring(0.85f, 350f))
+                        .verticalScroll(rememberScrollState()).padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    when (target) {
-                        Screen.Home -> Home(me, paired, { editing = true }, onSend, onReceive, onAddTile)
-                        Screen.Profile -> Profile(me, paired, controller, onPhoto) { editing = false }
-                        Screen.Nearby -> Nearby(state, paired, controller)
-                        Screen.Visible -> Visible(state, me, controller)
-                        Screen.Code -> Code(state, controller)
-                        Screen.Request -> Request(state, controller)
-                        Screen.Working -> Working(state, controller)
-                        Screen.Done -> Done(state, controller)
+                    Box(Modifier.size(40.dp, 5.dp).clip(CircleShape).background(Muted.copy(alpha = 0.35f)))
+                    AnimatedContent(
+                        targetState = screen,
+                        transitionSpec = {
+                            (fadeIn(tween(260)) + scaleIn(initialScale = 0.95f)) togetherWith fadeOut(tween(130))
+                        },
+                        label = "screen",
+                    ) { target ->
+                        Column(
+                            Modifier.fillMaxWidth().padding(top = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            when (target) {
+                                Screen.Setup -> Setup(bluetoothOn, wifiOn, onBluetooth, onWifi)
+                                Screen.Choose -> Choose(me, onSend, onReceive)
+                                Screen.Nearby -> Nearby(state, paired, controller)
+                                Screen.Visible -> Visible(state, me, controller)
+                                Screen.Code -> Code(state, controller)
+                                Screen.Request -> Request(state, controller)
+                                Screen.Working -> Working(state, controller)
+                                Screen.Done -> Done(state, controller)
+                            }
+                        }
+                    }
+                    if (idle) {
+                        Caption("Turns off in %d:%02d".format(secondsLeft / 60, secondsLeft % 60))
+                        Quiet("Turn off", onClose)
                     }
                 }
             }
@@ -109,62 +158,92 @@ fun AirLinkScreen(
     }
 }
 
-// ---- screens ----
+/** The app itself: profile and settings only. */
+@Composable
+fun SettingsScreen(controller: TransferController, onPhoto: () -> Unit, onAddTile: () -> Unit) {
+    val me by controller.people.profile.collectAsStateWithLifecycle()
+    val paired by controller.people.paired.collectAsStateWithLifecycle()
+    var minutes by remember { mutableStateOf(controller.people.onMinutes) }
+    AirLinkTheme {
+        Backdrop {
+            Column(
+                Modifier.fillMaxSize().safeDrawingPadding().verticalScroll(rememberScrollState()).padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Title("Settings")
+                Box(Modifier.clip(CircleShape).clickable(onClick = onPhoto)) { Avatar(me.name, me.avatar, 112.dp) }
+                Quiet("Change picture", onPhoto)
+                Panel {
+                    Caption("Name")
+                    BasicTextField(
+                        value = me.name,
+                        onValueChange = controller.people::rename,
+                        singleLine = true,
+                        textStyle = TextStyle(color = Ink, fontSize = 20.sp, fontFamily = Inter),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Panel {
+                    Caption("Stay on for")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(1, 3, 5, 10).forEach { option ->
+                            val selected = option == minutes
+                            Box(Modifier.weight(1f)) {
+                                Pressable(
+                                    Modifier.fillMaxWidth().height(48.dp).clip(CircleShape)
+                                        .background(if (selected) Blue else Color.White.copy(alpha = 0.6f)),
+                                    { minutes = option; controller.people.onMinutes = option },
+                                ) { Text("$option min", color = if (selected) Color.White else Ink, fontSize = 14.sp) }
+                            }
+                        }
+                    }
+                }
+                if (paired.isNotEmpty()) {
+                    Panel {
+                        Caption("Paired devices")
+                        paired.forEach { person ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Avatar(person.name, person.avatar, 40.dp)
+                                Text(person.name, Modifier.weight(1f).padding(horizontal = 12.dp), color = Ink)
+                                Quiet("Forget") { controller.people.forget(person.id) }
+                            }
+                        }
+                    }
+                }
+                Primary("Add to quick settings", onAddTile)
+                Caption("Send and receive from quick settings or the Share menu.")
+            }
+        }
+    }
+}
 
 @Composable
-private fun Home(
-    me: Person, paired: List<Person>, onProfile: () -> Unit,
-    onSend: () -> Unit, onReceive: () -> Unit, onAddTile: () -> Unit,
-) {
-    Spacer(Modifier.height(16.dp))
-    Box(Modifier.clip(CircleShape).clickable(onClick = onProfile)) { Avatar(me.name, me.avatar, 96.dp) }
+private fun Setup(bluetoothOn: Boolean, wifiOn: Boolean, onBluetooth: () -> Unit, onWifi: () -> Unit) {
+    Title("Getting ready")
+    Radio("Bluetooth", bluetoothOn, onBluetooth)
+    Radio("Wi-Fi", wifiOn, onWifi)
+    Caption("No internet or mobile data is needed")
+}
+
+@Composable
+private fun Radio(name: String, on: Boolean, onEnable: () -> Unit) {
+    Panel {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(name, Modifier.weight(1f), color = Ink, fontWeight = FontWeight.Medium)
+            if (on) Text("On ✓", color = Color(0xFF1E9E55)) else Quiet("Turn on", onEnable)
+        }
+    }
+}
+
+@Composable
+private fun Choose(me: Person, onSend: () -> Unit, onReceive: () -> Unit) {
+    Avatar(me.name, me.avatar, 64.dp)
     Title(me.name)
-    Caption("Tap your picture to edit your profile")
     Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
         ActionTile("↑", "Send", Modifier.weight(1f), onSend)
         ActionTile("↓", "Receive", Modifier.weight(1f), onReceive)
     }
-    if (paired.isNotEmpty()) {
-        Panel {
-            Caption("Paired devices")
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                paired.forEach { Bubble(it.name, it.avatar) }
-            }
-        }
-    }
-    Quiet("Add button to quick settings", onAddTile)
-}
-
-@Composable
-private fun Profile(
-    me: Person, paired: List<Person>, controller: TransferController, onPhoto: () -> Unit, onClose: () -> Unit,
-) {
-    Title("Your profile")
-    Box(Modifier.clip(CircleShape).clickable(onClick = onPhoto)) { Avatar(me.name, me.avatar, 128.dp) }
-    Quiet("Change picture", onPhoto)
-    Panel {
-        Caption("Name")
-        BasicTextField(
-            value = me.name,
-            onValueChange = controller.people::rename,
-            singleLine = true,
-            textStyle = TextStyle(color = Ink, fontSize = 20.sp),
-            modifier = Modifier.fillMaxWidth(),
-        )
-    }
-    if (paired.isNotEmpty()) {
-        Panel {
-            Caption("Paired devices")
-            paired.forEach { person ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Avatar(person.name, person.avatar, 40.dp)
-                    Text(person.name, Modifier.weight(1f).padding(horizontal = 12.dp), color = Ink)
-                    Quiet("Forget") { controller.people.forget(person.id) }
-                }
-            }
-        }
-    }
-    Primary("Done", onClose)
 }
 
 @Composable
@@ -203,7 +282,7 @@ private fun PeerBubble(peer: Peer, paired: List<Person>, controller: TransferCon
 
 @Composable
 private fun Visible(state: UiState, me: Person, controller: TransferController) {
-    Spacer(Modifier.height(48.dp))
+    Spacer(Modifier.height(4.dp))
     Radar { Avatar(me.name, me.avatar, 104.dp) }
     Title(if (state.message.isEmpty()) "Ready to receive" else "Not visible yet")
     Caption(state.message.ifEmpty { "Visible to nearby devices as ${me.name}" })
@@ -213,7 +292,7 @@ private fun Visible(state: UiState, me: Person, controller: TransferController) 
 
 @Composable
 private fun Code(state: UiState, controller: TransferController) {
-    Spacer(Modifier.height(48.dp))
+    Spacer(Modifier.height(4.dp))
     Panel {
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
             Avatar(state.peerName, state.peerAvatar, 88.dp)
@@ -228,7 +307,7 @@ private fun Code(state: UiState, controller: TransferController) {
 
 @Composable
 private fun Request(state: UiState, controller: TransferController) {
-    Spacer(Modifier.height(32.dp))
+    
     Panel {
         Column(
             Modifier.fillMaxWidth(),
@@ -251,7 +330,7 @@ private fun Request(state: UiState, controller: TransferController) {
 
 @Composable
 private fun Working(state: UiState, controller: TransferController) {
-    Spacer(Modifier.height(48.dp))
+    Spacer(Modifier.height(4.dp))
     val transferring = state.phase == Phase.Transferring && state.total > 0
     val fraction by animateFloatAsState(
         if (state.total > 0) state.bytes.toFloat() / state.total else 0f, tween(300), label = "progress",
@@ -280,6 +359,7 @@ private fun Working(state: UiState, controller: TransferController) {
         },
     )
     if (state.currentFile.isNotEmpty()) Caption(state.currentFile)
+    if (state.link.isNotEmpty()) Caption(state.link)
     if (transferring) {
         Panel {
             Text(
@@ -297,7 +377,7 @@ private fun Working(state: UiState, controller: TransferController) {
 
 @Composable
 private fun Done(state: UiState, controller: TransferController) {
-    Spacer(Modifier.height(96.dp))
+    Spacer(Modifier.height(8.dp))
     val pop = remember { Animatable(0f) }
     LaunchedEffect(Unit) { pop.animateTo(1f, spring(0.5f, 260f)) }
     Box(
@@ -336,9 +416,9 @@ private fun Backdrop(content: @Composable () -> Unit) {
     }
 }
 
-private fun Modifier.frosted(shape: RoundedCornerShape) = this
+private fun Modifier.frosted(shape: RoundedCornerShape, clarity: Float = 0.6f) = this
     .clip(shape)
-    .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.72f), Color.White.copy(alpha = 0.48f))))
+    .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = clarity), Color.White.copy(alpha = clarity - 0.1f))))
     .border(1.dp, Color.White.copy(alpha = 0.9f), shape)
 
 @Composable
