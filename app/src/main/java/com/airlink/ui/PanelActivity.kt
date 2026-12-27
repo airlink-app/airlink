@@ -61,7 +61,7 @@ class PanelActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val bars = SystemBarStyle.light(0, 0)
+        val bars = SystemBarStyle.dark(0)
         enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         var blurred = false
         if (Build.VERSION.SDK_INT >= 31 && getSystemService(WindowManager::class.java).isCrossWindowBlurEnabled) {

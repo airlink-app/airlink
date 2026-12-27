@@ -1,0 +1,371 @@
+package com.airlink.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.*
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.airlink.people.Person
+import com.airlink.transfer.Peer
+import com.airlink.transfer.Phase
+import com.airlink.transfer.TransferController
+import com.airlink.transfer.UiState
+
+private enum class Screen { Setup, Choose, Nearby, Visible, Code, Request, Working, Done }
+
+/** The clear pop-up shown over whatever is on screen. */
+@Composable
+fun PanelScreen(
+    controller: TransferController,
+    blurred: Boolean,
+    ready: Boolean,
+    bluetoothOn: Boolean,
+    wifiOn: Boolean,
+    secondsLeft: Long,
+    onBluetooth: () -> Unit,
+    onWifi: () -> Unit,
+    onSend: () -> Unit,
+    onReceive: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val state by controller.state.collectAsStateWithLifecycle()
+    val me by controller.people.profile.collectAsStateWithLifecycle()
+    val paired by controller.people.paired.collectAsStateWithLifecycle()
+
+    val screen = when (state.phase) {
+        Phase.Idle -> if (ready) Screen.Choose else Screen.Setup
+        Phase.Discovering -> Screen.Nearby
+        Phase.Advertising -> Screen.Visible
+        Phase.Confirm -> Screen.Code
+        Phase.Offered -> Screen.Request
+        Phase.Done -> Screen.Done
+        else -> Screen.Working
+    }
+    val idle = screen == Screen.Setup || screen == Screen.Choose || screen == Screen.Done
+    val time = "%d:%02d".format(secondsLeft / 60, secondsLeft % 60)
+
+    AirLinkTheme(ClearPalette) {
+        BackHandler { if (idle) onClose() else controller.cancel() }
+        val rise = remember { Animatable(1f) }
+        LaunchedEffect(Unit) { rise.animateTo(0f, spring(0.8f, 280f)) }
+        val shape = RoundedCornerShape(44.dp)
+        // Darker when the phone can't blur, so white text stays readable.
+        val shade = if (blurred) 0.34f else 0.82f
+        Box(
+            Modifier.fillMaxSize()
+                .clickable(remember { MutableInteractionSource() }, indication = null) { if (idle) onClose() }
+                .safeDrawingPadding().padding(12.dp),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Column(
+                Modifier.fillMaxWidth().heightIn(max = 640.dp)
+                    .graphicsLayer { translationY = rise.value * size.height }
+                    .clip(shape)
+                    .background(Color(0xFF25262B).copy(alpha = shade))
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color.White.copy(alpha = 0.20f), Color.White.copy(alpha = 0.05f)),
+                        ),
+                    )
+                    .rim(shape)
+                    .clickable(remember { MutableInteractionSource() }, indication = null) {}
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(Modifier.size(40.dp, 5.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.45f)))
+                AnimatedContent(
+                    targetState = screen,
+                    transitionSpec = {
+                        ((fadeIn(tween(300, delayMillis = 60)) + scaleIn(tween(360), initialScale = 0.94f))
+                            togetherWith fadeOut(tween(120)))
+                            .using(SizeTransform(clip = false) { _, _ -> spring(0.85f, 320f) })
+                    },
+                    label = "screen",
+                ) { target ->
+                    Column(
+                        Modifier.fillMaxWidth().padding(top = 18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        when (target) {
+                            Screen.Setup -> Setup(bluetoothOn, wifiOn, time, onBluetooth, onWifi, onClose)
+                            Screen.Choose -> Choose(me, time, onSend, onReceive, onClose)
+                            Screen.Nearby -> Nearby(state, paired, controller)
+                            Screen.Visible -> Visible(state, me, controller)
+                            Screen.Code -> Code(state, controller)
+                            Screen.Request -> Request(state, controller)
+                            Screen.Working -> Working(state, controller)
+                            Screen.Done -> Done(state, controller, onClose)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Setup(
+    bluetoothOn: Boolean, wifiOn: Boolean, time: String,
+    onBluetooth: () -> Unit, onWifi: () -> Unit, onClose: () -> Unit,
+) {
+    Header("Getting ready", "No internet or mobile data needed", time)
+    Appear(0) {
+        Pill("Bluetooth", if (bluetoothOn) "On" else "Turn on", if (bluetoothOn) Green else Orange,
+            if (bluetoothOn) null else onBluetooth)
+    }
+    Appear(1) {
+        Pill("Wi-Fi", if (wifiOn) "On" else "Turn on", if (wifiOn) Green else Orange, if (wifiOn) null else onWifi)
+    }
+    Appear(2) { Secondary("Turn off", onClick = onClose) }
+}
+
+@Composable
+private fun Choose(me: Person, time: String, onSend: () -> Unit, onReceive: () -> Unit, onClose: () -> Unit) {
+    Header(me.name, "Ready to share", "ON $time", Color(0xFF248A3D))
+    Appear(0) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Action("Send", "Photos and files", up = true, Modifier.weight(1f), onSend)
+            Action("Receive", "Be visible", up = false, Modifier.weight(1f), onReceive)
+        }
+    }
+    Appear(1) { Secondary("Turn off", onClick = onClose) }
+}
+
+@Composable
+private fun Action(title: String, subtitle: String, up: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Pressable(modifier, onClick) {
+        Column(
+            Modifier.fillMaxWidth().surface(RoundedCornerShape(30.dp)).padding(vertical = 22.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier.size(68.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.95f)),
+                contentAlignment = Alignment.Center,
+            ) { Arrow(up) }
+            Label(title, 17.sp, FontWeight.Bold)
+            Sub(subtitle)
+        }
+    }
+}
+
+@Composable
+private fun Arrow(up: Boolean) {
+    Canvas(Modifier.size(28.dp)) {
+        val w = size.width
+        val stroke = 3.2.dp.toPx()
+        val tip = if (up) w * 0.12f else w * 0.88f
+        val tail = if (up) w * 0.88f else w * 0.12f
+        val wing = if (up) w * 0.42f else w * 0.58f
+        val color = Color(0xFF17181C)
+        drawLine(color, Offset(w / 2, tail), Offset(w / 2, tip), stroke, StrokeCap.Round)
+        drawLine(color, Offset(w / 2, tip), Offset(w * 0.2f, wing), stroke, StrokeCap.Round)
+        drawLine(color, Offset(w / 2, tip), Offset(w * 0.8f, wing), stroke, StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun Nearby(state: UiState, paired: List<Person>, controller: TransferController) {
+    Header("Choose a device", "${state.selected.size} file(s) · ${fileSize(state.total)}")
+    Card {
+        if (state.peers.isEmpty()) {
+            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                Radar { Box(Modifier.size(14.dp).clip(CircleShape).background(Color.White)) }
+                Sub("On the other phone, tap Receive", align = TextAlign.Center)
+            }
+        } else {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                state.peers.forEach { peer -> key(peer.id) { PeerBubble(peer, paired, controller) } }
+            }
+        }
+    }
+    if (state.message.isNotEmpty()) Sub(state.message, align = TextAlign.Center)
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Secondary("Cancel", Modifier.weight(1f), controller::cancel)
+        Secondary("Search again", Modifier.weight(1f), controller::discover)
+    }
+}
+
+@Composable
+private fun PeerBubble(peer: Peer, paired: List<Person>, controller: TransferController) {
+    // The short tag only picks which saved picture to show. Identity is verified after connecting.
+    val saved = paired.firstOrNull { peer.tag.isNotEmpty() && it.id.startsWith(peer.tag) }
+    val pop = remember { Animatable(0.3f) }
+    LaunchedEffect(Unit) { pop.animateTo(1f, spring(0.5f, 260f)) }
+    Pressable(Modifier.width(88.dp).graphicsLayer { scaleX = pop.value; scaleY = pop.value }, {
+        controller.connect(peer)
+    }) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Avatar(peer.name, saved?.avatar, 72.dp)
+            Label(peer.name, 13.sp, lines = 1)
+            if (saved != null) Sub("Paired")
+        }
+    }
+}
+
+@Composable
+private fun Visible(state: UiState, me: Person, controller: TransferController) {
+    val failed = state.message.isNotEmpty()
+    Header(
+        if (failed) "Not visible yet" else "Ready to receive",
+        if (failed) state.message else "Nearby phones see you as ${me.name}",
+    )
+    Radar { Avatar(me.name, me.avatar, 96.dp) }
+    if (failed) Primary("Try again", onClick = controller::receive)
+    Secondary("Stop", onClick = controller::cancel)
+}
+
+@Composable
+private fun Code(state: UiState, controller: TransferController) {
+    Header("Pair with ${state.peerName}", "Both phones must show this code", "NEW")
+    Appear(0) {
+        Card {
+            Column(
+                Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Avatar(state.peerName, state.peerAvatar, 76.dp)
+                Label(state.code.toList().joinToString(" "), 40.sp, FontWeight.Bold, lines = 1)
+            }
+        }
+    }
+    Primary("Codes match", onClick = controller::confirmCode)
+    Secondary("Cancel", onClick = controller::cancel)
+}
+
+@Composable
+private fun Request(state: UiState, controller: TransferController) {
+    Appear(0) { Avatar(state.peerName, state.peerAvatar, 92.dp) }
+    Label(state.peerName, 22.sp, FontWeight.Bold, align = TextAlign.Center)
+    Sub("wants to send ${state.incoming.size} file(s) · ${fileSize(state.total)}", align = TextAlign.Center)
+    state.incoming.take(4).forEachIndexed { index, item ->
+        Appear(index + 1) { Pill(item.name, fileSize(item.size)) }
+    }
+    if (state.incoming.size > 4) Sub("and ${state.incoming.size - 4} more")
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Secondary("Decline", Modifier.weight(1f), controller::rejectOffer)
+        Primary("Accept", Modifier.weight(1f), controller::acceptOffer)
+    }
+}
+
+@Composable
+private fun Working(state: UiState, controller: TransferController) {
+    val moving = state.phase == Phase.Transferring && state.total > 0
+    val fraction by animateFloatAsState(
+        if (state.total > 0) state.bytes.toFloat() / state.total else 0f, tween(400), label = "progress",
+    )
+    val title = when (state.phase) {
+        Phase.Preparing -> "Preparing"
+        Phase.Connecting -> "Connecting"
+        Phase.AwaitingApproval -> "Waiting"
+        Phase.Verifying -> "Verifying"
+        else -> if (state.sending) "Sending" else "Receiving"
+    }
+    val fast = state.link.startsWith("Fast")
+    Header(
+        title, state.peerName,
+        if (state.link.isEmpty()) null else if (fast) "FAST" else "SLOWER",
+        if (fast) Color(0xFF248A3D) else Orange,
+    )
+    Ring(if (moving) fraction else null, 188.dp) {
+        if (moving) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Label("${(fraction * 100).toInt()}%", 42.sp, FontWeight.Bold)
+                Sub(fileSize(state.bytes))
+            }
+        } else {
+            Avatar(state.peerName.ifEmpty { "?" }, state.peerAvatar, 120.dp)
+        }
+    }
+    if (state.currentFile.isNotEmpty()) Label(state.currentFile, align = TextAlign.Center, lines = 1)
+    if (moving) {
+        Card {
+            Bar(fraction)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Stat("Speed", state.speed?.let { "${fileSize(it.current.toLong())}/s" } ?: "–")
+                Stat("Average", state.speed?.let { "${fileSize(it.average.toLong())}/s" } ?: "–")
+                Stat("Left", state.speed?.etaSeconds?.let { "%d:%02d".format(it / 60, it % 60) } ?: "–")
+            }
+        }
+    }
+    Secondary("Cancel", onClick = controller::cancel)
+}
+
+@Composable
+private fun Stat(name: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Sub(name)
+        Label(value, 15.sp, FontWeight.Bold, lines = 1)
+    }
+}
+
+@Composable
+private fun Done(state: UiState, controller: TransferController, onClose: () -> Unit) {
+    val draw = remember { Animatable(0f) }
+    val pop = remember { Animatable(0.4f) }
+    LaunchedEffect(Unit) { pop.animateTo(1f, spring(0.45f, 260f)) }
+    LaunchedEffect(Unit) { draw.animateTo(1f, tween(500, delayMillis = 180)) }
+    Box(
+        Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value }.size(112.dp).clip(CircleShape)
+            .background(if (state.success) Green else Orange),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (state.success) {
+            Canvas(Modifier.size(56.dp)) {
+                val a = Offset(size.width * 0.12f, size.height * 0.54f)
+                val b = Offset(size.width * 0.40f, size.height * 0.80f)
+                val c = Offset(size.width * 0.90f, size.height * 0.24f)
+                val first = (draw.value / 0.4f).coerceAtMost(1f)
+                val second = ((draw.value - 0.4f) / 0.6f).coerceAtLeast(0f)
+                val width = 7.dp.toPx()
+                drawLine(Color.White, a, a + (b - a) * first, width, StrokeCap.Round)
+                if (second > 0f) drawLine(Color.White, b, b + (c - b) * second, width, StrokeCap.Round)
+            }
+        } else {
+            Label("!", 56.sp, FontWeight.Bold, Color.White)
+        }
+    }
+    Label(state.message, 20.sp, FontWeight.Bold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center, lines = 4)
+    Primary("Done", onClick = onClose)
+    Secondary("Share more", onClick = controller::reset)
+}
+
+@Composable
+private fun Radar(center: @Composable () -> Unit) {
+    val wave by rememberInfiniteTransition(label = "radar").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(2600, easing = LinearEasing)), label = "wave",
+    )
+    Box(Modifier.size(196.dp), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.fillMaxSize()) {
+            repeat(3) {
+                val p = (wave + it / 3f) % 1f
+                drawCircle(Color.White.copy(alpha = 0.22f * (1f - p)), radius = size.minDimension / 2 * p)
+            }
+        }
+        center()
+    }
+}
