@@ -36,6 +36,7 @@ class TransferService : Service() {
     private fun updateBar(state: UiState) {
         val moving = state.phase in listOf(Phase.Preparing, Phase.AwaitingApproval, Phase.Transferring, Phase.Verifying)
         val finished = state.phase == Phase.Done && bar.shown
+        if (state.linking) return bar.hide()
         if (AirLinkApp.panelVisible || !(moving || finished)) return bar.hide()
         val percent = if (state.total > 0) (state.bytes * 100 / state.total).toInt() else 0
         if (finished) {

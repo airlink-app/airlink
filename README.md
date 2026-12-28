@@ -127,3 +127,9 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Unfinished sends survive restarts (7 days): Resume or Start new. Files under 20 MB that hadn't finished are sent again.
 - The link refreshes itself when Wi-Fi comes on. Turbo is chosen on the linked screen.
 - Not yet verified on devices.
+
+## 0.16.0: synchronized linking
+- Phones connect silently, then both show one 3 s countdown started by the same signal.
+- A clearly weak signal or "Not now" stops it on both. Failed attempts retry without an error screen.
+- Removed the time limit on connecting. Tap linking needs 0.16.0 on both phones.
+- Not yet verified on devices.

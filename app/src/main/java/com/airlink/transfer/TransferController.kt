@@ -90,6 +90,8 @@ data class UiState(
     val turbo: Boolean = false,
     /** Reconnecting by itself to use Wi-Fi or Turbo. */
     val refreshing: Boolean = false,
+    /** Linked underneath; waiting for both screens before the countdown. */
+    val syncing: Boolean = false,
 )
 
 /**
@@ -101,7 +103,7 @@ data class UiState(
 class TransferController(private val context: Context) {
     private companion object {
         /** First version that understands tap pairing. */
-        const val TAP_VERSION = 8
+        const val TAP_VERSION = 17
         const val TAP_MS = TAP_DURATION_MS
         /** First version that can continue an interrupted transfer. */
         const val RESUME_VERSION = 13
@@ -109,8 +111,8 @@ class TransferController(private val context: Context) {
         const val TURBO_VERSION = 14
         /** First version that can refresh a link and discard saved progress. */
         const val REFRESH_VERSION = 16
-        /** Extra time only when the two phones are already mid-handshake at the limit. */
-        const val HANDSHAKE_GRACE_MS = 1500L
+        /** A silent attempt that hasn't got anywhere by now is started over. */
+        const val LINK_TIMEOUT_MS = 15_000L
         /** Smaller files are simply sent again. */
         const val STREAM_MIN = 20L * 1024 * 1024
     }
@@ -132,7 +134,6 @@ class TransferController(private val context: Context) {
     var onIncoming: () -> Unit = {}
     /** A phone was held close while the pop-up was closed. */
     var onTapDetected: () -> Unit = {}
-    private var openRequestedAt = 0L
     private var scanStartedAt = 0L
 
     /** In paired-only mode the name is withheld and other phones hide us unless they saved us. */
@@ -191,9 +192,16 @@ class TransferController(private val context: Context) {
     private var lastAttempt = 0L
     private var skipTag: String? = null
     private var skipSeenAt = 0L
-    private var lastTick = 0L
+    private var aborting = false
     private var offering: Job? = null
-    private var tapAttempts = 0
+    private var approachTag: String? = null
+    private var approachAt = 0L
+    private var jitter = 0L
+    private var linkTag = ""
+    private var linkStartedAt = 0L
+    private var peerReady = false
+    private var sentReady = false
+    private var connectedAt = 0L
     /** A paired device chosen in the Share menu: connect as soon as it shows up. */
     private var preferred: String? = null
     private val resumeStore = ResumeStore(File(context.filesDir, "resume"))
@@ -301,29 +309,25 @@ class TransferController(private val context: Context) {
                 if (ble.bluetoothOn) {
                     // Start searching as soon as a phone is around, so it's already known by the time they touch.
                     val prewarm = !open && (phase == Phase.Idle || phase == Phase.Done) && _visibility.value != Visibility.Off &&
-                        inUse() && (ble.anyNearby() || _state.value.pairing != null)
+                        inUse() && (ble.anyNearby() || approachTag != null)
                     val now = SystemClock.elapsedRealtime()
                     // A finished or dropped session must not stop the phones being touched again.
                     val free = phase == Phase.Idle || (phase == Phase.Done && now - finishedAt > 1500)
-                    val linkingNow = _state.value.pairing != null && phase != Phase.Connected
                     tapMode(open && free, prewarm)
-                    ble.advertise(armed || phase == Phase.Advertising || linkingNow, identity.id.take(8))
-                    // With Discovery on, keep listening from any screen while the phone is in use.
-                    val background = !open && free && _visibility.value != Visibility.Off && inUse()
-                    val dialing = _state.value.linking && phase == Phase.Connecting
-                    val looking = background || linkingNow ||
-                        (open && (phase == Phase.Discovering || free))
-                    // Android slows down very long scans, so start a fresh one now and then.
-                    if (looking && now - scanStartedAt > 10 * 60_000L) {
+                    // Kept steady: the other phone needs the beacon throughout, and Android
+                    // silently throttles apps that keep restarting a scan.
+                    val live = open || _state.value.linking ||
+                        (_visibility.value != Visibility.Off && inUse())
+                    ble.advertise(live || armed || phase == Phase.Advertising, identity.id.take(8))
+                    if (live && now - scanStartedAt > 10 * 60_000L) {
                         ble.scan(false)
                         scanStartedAt = now
                     }
-                    ble.scan(looking)
-                    val close = if (looking) ble.closest() else null
+                    ble.scan(live)
+                    val close = if (live) ble.closest() else null
                     _nearest.value = close
-                    if (free && (open || background)) watchForTap(close, open)
-                    if (dialing) watchDial()
-                    watchLimit()
+                    if (free && live) watchForTap(close, open)
+                    watchSilentLink()
                     refreshTag?.let { tag ->
                         val found = _state.value.peers.firstOrNull { it.tag == tag }
                         if (found != null && phase == Phase.Idle) {
@@ -371,72 +375,38 @@ class TransferController(private val context: Context) {
         context.getSystemService(PowerManager::class.java).isInteractive &&
             !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
-    private fun clearPairing() {
-        openRequestedAt = 0
-        if (_state.value.pairing != null) set { copy(pairing = null, pairingStartedAt = 0) }
-    }
-
-    /** A countdown the person can abandon just by pulling the phones apart. */
+    /** Phones close together: connect without showing anything yet. */
     private fun watchForTap(close: String?, open: Boolean) {
         val now = SystemClock.elapsedRealtime()
         skipTag?.let {
-            if (close == it) skipSeenAt = now
+            if (close == it) skipSeenAt = maxOf(skipSeenAt, now)
             if (now - skipSeenAt > 1500) skipTag = null
         }
         if (close == null || close == skipTag) {
-            // A weak moment of Bluetooth is not the same as pulling the phones apart.
-            val held = _state.value.pairing
-            if (close == null && held != null && !ble.movedAway(held.tag) &&
-                now - _state.value.pairingStartedAt < TAP_MS
-            ) {
-                return
-            }
-            return clearPairing()
-        }
-        val saved = people.paired.value.firstOrNull { it.id.startsWith(close) }
-        if (!open && _visibility.value == Visibility.Paired && saved == null) return clearPairing()
-        val found = _state.value.peers.firstOrNull { it.tag == close }
-        if (found != null && found.version < TAP_VERSION) return clearPairing()
-
-        val current = _state.value.pairing
-        if (current?.tag != close) {
-            // Start the moment the other phone is felt; its full details can arrive during the countdown.
-            val shown = found ?: Peer("", saved?.name ?: "Nearby phone", close, TAP_VERSION)
-            haptics.detected()
-            openRequestedAt = 0
-            if (phase == Phase.Done) newSession()
-            set { copy(pairing = shown, pairingStartedAt = now) }
+            approachTag = null
             return
         }
-        if (!open) {
-            if (openRequestedAt == 0L) {
-                openRequestedAt = now
-                onTapDetected()
-            } else if (now - openRequestedAt > 4000) {
-                // The phone didn't let the pop-up appear; the notification remains.
-                skip(close)
-                clearPairing()
-            }
+        if (!open && _visibility.value == Visibility.Paired && people.paired.value.none { it.id.startsWith(close) }) {
             return
         }
-        if (found != null && current.id != found.id) set { copy(pairing = found) }
-        val held = now - _state.value.pairingStartedAt
-        if (held < TAP_MS && now - lastTick > 600) {
-            lastTick = now
-            haptics.tick()
+        if (approachTag != close) {
+            approachTag = close
+            approachAt = now
+            jitter = (0L..300L).random() // so two failed attempts don't collide again
         }
-        // Dial while the animation plays. One side goes first; the other follows if nothing arrives.
-        val wait = if (identity.id.take(8) < close) 0L else 1200L
-        if (found != null && held >= wait) {
-            tapConnect(found)
-        } else if (held > TAP_MS + HANDSHAKE_GRACE_MS) {
-            skip(close)
-            clearPairing()
-        }
+        val found = _state.value.peers.firstOrNull { it.tag == close } ?: return
+        if (found.version < TAP_VERSION) return
+        // One side calls first; the other only if nothing arrives.
+        val wait = if (identity.id.take(8) < close) 0L else 1500L
+        if (now - approachAt >= wait + jitter) tapConnect(found)
     }
 
     private fun tapConnect(peer: Peer) {
+        if (phase == Phase.Done) newSession()
         skip(peer.tag)
+        approachTag = null
+        linkTag = peer.tag
+        linkStartedAt = SystemClock.elapsedRealtime()
         endpoint = peer.id
         tapping = true
         searching = false
@@ -452,45 +422,107 @@ class TransferController(private val context: Context) {
             ConnectionOptions.Builder().setConnectionType(connectionType).build(),
         ).addOnFailureListener {
             // If the other phone's call already came through, keep that one.
-            if (phase == Phase.Connecting && token.isEmpty() && !retryTap()) {
-                fail("Couldn't connect. Move apart and try again.", it)
+            if (phase == Phase.Connecting && token.isEmpty()) {
+                Log.w("AirLink", "Link attempt failed", it)
+                linkFailed()
             }
         }
     }
 
-    /** The link lands within the animation, or we go back. */
-    private fun watchLimit() {
+    /** While connecting out of sight: give up if the phones part, start over if it stalls. */
+    private fun watchSilentLink() {
         val current = _state.value
-        val tag = current.pairing?.tag ?: return
+        if (aborting || !current.linking || current.refreshing || current.pairing != null) return
         if (phase != Phase.Connecting && phase != Phase.AwaitingApproval) return
-        val elapsed = SystemClock.elapsedRealtime() - current.pairingStartedAt
-        if (elapsed < TAP_MS || (token.isNotEmpty() && elapsed < TAP_MS + HANDSHAKE_GRACE_MS)) return
-        skip(tag)
-        finish("Couldn't link in time. Move the phones apart, then touch again.")
-    }
-
-    /** Pulling away early abandons the link. */
-    private fun watchDial() {
-        val tag = _state.value.pairing?.tag ?: return
-        val now = SystemClock.elapsedRealtime()
-        if (!proceeded && now - _state.value.pairingStartedAt < TAP_MS && ble.movedAway(tag)) {
-            skip(tag)
-            reset()
+        if (ble.movedAway(linkTag)) {
+            abortLink(tell = true, again = true)
+        } else if (SystemClock.elapsedRealtime() - linkStartedAt > LINK_TIMEOUT_MS) {
+            linkFailed()
         }
     }
 
-    /** Quietly tries again, keeping the animation on screen. */
-    private fun retryTap(): Boolean {
-        val peer = _state.value.pairing ?: return false
-        val startedAt = _state.value.pairingStartedAt
-        if (!_state.value.linking || proceeded || tapAttempts >= 2) return false
-        if (SystemClock.elapsedRealtime() - startedAt >= TAP_MS) return false
-        val attempt = tapAttempts + 1
+    /** A silent retry: no error screen, and touching phones try again at once. */
+    private fun linkFailed() {
         reset()
-        tapAttempts = attempt
         skipTag = null
-        set { copy(pairing = peer.copy(id = ""), pairingStartedAt = startedAt) }
-        return true
+        approachTag = null // pick a new random delay, so two calls don't collide again
+    }
+
+    /** Ends linking on this phone, and on the other when [tell] is set. */
+    private fun abortLink(tell: Boolean, again: Boolean) {
+        if (aborting) return
+        aborting = true
+        val tag = linkTag
+        if (tell) send(Msg.Abort(again))
+        scope.cancel()
+        scope = newScope()
+        set { copy(pairing = null, pairingStartedAt = 0, syncing = false) }
+        scope.launch {
+            delay(250) // let the message leave before hanging up
+            reset()
+            if (again) skipTag = null else skip(tag)
+        }
+    }
+
+    /** Both phones are linked underneath. Wait until both screens are up, then count down together. */
+    private fun prepareCountdown() {
+        linkStartedAt = SystemClock.elapsedRealtime()
+        set { copy(phase = Phase.AwaitingApproval, syncing = true) }
+        if (!AirLinkApp.panelVisible) onTapDetected()
+        scope.launch {
+            val shown = withTimeoutOrNull(8000) {
+                while (!AirLinkApp.panelVisible) delay(50)
+                true
+            }
+            if (shown == null) return@launch abortLink(tell = true, again = false)
+            sentReady = true
+            send(Msg.Ready)
+            startIfBothReady()
+        }
+    }
+
+    /** One phone, chosen the same way on both, gives the signal. */
+    private fun leads() = identity.id < (peer?.id ?: "")
+
+    private fun startIfBothReady() {
+        if (aborting || !leads() || !sentReady || !peerReady || _state.value.pairing != null) return
+        send(Msg.Go)
+        scope.launch {
+            delay(80) // roughly the time the signal takes to arrive
+            countdown()
+        }
+    }
+
+    private fun countdown() {
+        val other = peer ?: return
+        if (aborting || _state.value.pairing != null) return
+        val tag = other.id.take(8)
+        val startedAt = SystemClock.elapsedRealtime()
+        haptics.detected()
+        set {
+            copy(
+                syncing = false, pairingStartedAt = startedAt,
+                pairing = Peer(endpoint.orEmpty(), other.name, tag, peerVersion),
+            )
+        }
+        scope.launch {
+            var lastTick = startedAt
+            while (phase == Phase.AwaitingApproval) {
+                delay(100)
+                val now = SystemClock.elapsedRealtime()
+                if (ble.movedAway(tag)) return@launch abortLink(tell = true, again = true)
+                if (now - lastTick > 600 && now - startedAt < TAP_MS) {
+                    lastTick = now
+                    haptics.tick()
+                }
+                // The leader confirms for both; the other waits for that word.
+                if (leads() && now - startedAt >= TAP_MS) {
+                    send(Msg.Tap)
+                    return@launch connectedByTap()
+                }
+                if (now - startedAt > TAP_MS + 3000) return@launch linkFailed()
+            }
+        }
     }
 
     private fun skip(tag: String) {
@@ -498,19 +530,25 @@ class TransferController(private val context: Context) {
         skipSeenAt = SystemClock.elapsedRealtime()
     }
 
+    /** "Not now": stops on both phones. */
     fun dismissPairing() {
-        _state.value.pairing?.let { skip(it.tag) }
-        if (phase == Phase.Idle) set { copy(pairing = null, pairingStartedAt = 0) } else reset()
+        if (_state.value.linking) abortLink(tell = true, again = false) else reset()
     }
+
+    /** True while a link is being made out of sight, which any deliberate action may replace. */
+    private val silent
+        get() = _state.value.linking && _state.value.pairing == null &&
+            (phase == Phase.Connecting || phase == Phase.AwaitingApproval)
 
     private fun connectedByTap() {
         haptics.connected()
+        connectedAt = SystemClock.elapsedRealtime()
         refreshTag = null
         // Linking is over: later screens must never fall back to the linking animation.
         set {
             copy(
                 phase = Phase.Connected, sending = false, selected = emptyList(), total = 0,
-                pairing = null, pairingStartedAt = 0, linking = false, refreshing = false,
+                pairing = null, pairingStartedAt = 0, linking = false, refreshing = false, syncing = false,
             )
         }
     }
@@ -518,6 +556,7 @@ class TransferController(private val context: Context) {
     // ---- entry points from the UI ----
 
     fun select(uris: List<Uri>) {
+        if (silent) reset()
         if (phase == Phase.Connected) return sendOverConnection(uris)
         if (busy) return set { copy(message = "Finish or cancel the current transfer first.") }
         reset()
@@ -559,6 +598,7 @@ class TransferController(private val context: Context) {
     }
 
     fun receive() {
+        if (silent) reset()
         if (busy) return
         reset()
         set { copy(phase = Phase.Advertising, sending = false) }
@@ -615,6 +655,7 @@ class TransferController(private val context: Context) {
     /** First-time pairing: both people compare the code before any file information is exchanged. */
     fun confirmCode() {
         if (phase != Phase.Confirm) return
+        linkStartedAt = SystemClock.elapsedRealtime()
         set { copy(phase = Phase.Connecting) }
         confirmLocally()
     }
@@ -634,7 +675,9 @@ class TransferController(private val context: Context) {
             confirmLocally()
         } else {
             // Comparing codes takes as long as the people need.
-            set { copy(phase = Phase.Confirm, pairing = null, pairingStartedAt = 0, linking = false, refreshing = false) }
+            set { copy(phase = Phase.Confirm, refreshing = false) }
+            // A first-time pairing needs the code on screen.
+            if (_state.value.linking && !AirLinkApp.panelVisible) onTapDetected()
         }
     }
 
@@ -644,7 +687,8 @@ class TransferController(private val context: Context) {
         proceeded = true
         people.save(other)
         when {
-            tapping -> { send(Msg.Tap); connectedByTap() }
+            _state.value.refreshing && tapping -> { send(Msg.Tap); connectedByTap() }
+            _state.value.linking -> prepareCountdown()
             _state.value.sending -> offerFiles()
             else -> set { copy(phase = Phase.AwaitingApproval) }
         }
@@ -883,7 +927,9 @@ class TransferController(private val context: Context) {
         nextIndex = 0
         fromStandby = false
         tapping = false
-        tapAttempts = 0
+        peerReady = false
+        sentReady = false
+        aborting = false
         preferred = null
         offering = null
         refreshTag = null
@@ -1002,17 +1048,14 @@ class TransferController(private val context: Context) {
                 client.stopDiscovery()
                 skip(advert.tag)
             }
-            // Play the animation on the phone being dialled, even if it didn't sense the tap itself.
+            // A call started by touching: link quietly; the animation waits until both are ready.
             val known = people.paired.value.any { advert.tag.isNotEmpty() && it.id.startsWith(advert.tag) }
             val tapped = advert.tap && (_visibility.value != Visibility.Paired || known || AirLinkApp.panelVisible)
             if (standby && tapped && !_state.value.refreshing) {
-                if (_state.value.pairing?.tag != advert.tag) haptics.detected()
-                set {
-                    copy(
-                        pairing = Peer(id, advert.name, advert.tag, advert.version),
-                        pairingStartedAt = SystemClock.elapsedRealtime(), linking = true,
-                    )
-                }
+                linkTag = advert.tag
+                linkStartedAt = SystemClock.elapsedRealtime()
+                approachTag = null
+                set { copy(linking = true) }
             }
             armed = false
             client.stopAdvertising()
@@ -1023,7 +1066,6 @@ class TransferController(private val context: Context) {
                     code = info.authenticationDigits,
                 )
             }
-            if (standby && tapped && !_state.value.refreshing && !AirLinkApp.panelVisible) onTapDetected()
             // Encrypted channel only. Nothing about files is sent until identity is settled.
             client.acceptConnection(id, payloads).addOnFailureListener { fail("Couldn't connect. Try again.", it) }
         }
@@ -1031,8 +1073,8 @@ class TransferController(private val context: Context) {
         override fun onConnectionResult(id: String, resolution: ConnectionResolution) {
             if (id != endpoint || phase == Phase.Done) return
             if (!resolution.status.isSuccess) {
-                if (!retryTap()) fail("The connection was declined or failed.")
-                return
+                if (_state.value.linking) return linkFailed()
+                return fail("The connection was declined or failed.")
             }
             runCatching { TransferService.start(context) }
                 .onFailure { Log.w("AirLink", "Foreground service not started", it) }
@@ -1055,7 +1097,9 @@ class TransferController(private val context: Context) {
             if (id != endpoint || phase == Phase.Done) return
             // During a refresh the other phone may hang up first; that is expected.
             if (_state.value.refreshing && phase == Phase.Connected) return
-            if (retryTap()) return
+            if (aborting) return
+            // A drop while still linking is retried without bothering anyone.
+            if (_state.value.linking && phase != Phase.Connected) return linkFailed()
             val wasLinked = phase == Phase.Connected
             fail(
                 if (wasLinked) "The link dropped. Touch the phones together to link again."
@@ -1219,13 +1263,23 @@ class TransferController(private val context: Context) {
                 peer = other
                 set { copy(peerName = other.name, peerAvatar = other.avatar, peerId = other.id) }
                 if (fromStandby && !_state.value.linking) onIncoming()
-                if (!_state.value.sending && _state.value.pairing == null) haptics.detected()
+                if (!_state.value.sending && !_state.value.linking) haptics.detected()
                 send(Msg.Trust(people.isPaired(other.id)))
                 evaluateTrust()
             }
             msg is Msg.Trust -> { peerKnowsMe = msg.known; evaluateTrust() }
             msg is Msg.Confirm -> { peerConfirmed = true; proceedIfReady() }
-            msg is Msg.Tap && !sending && proceeded && phase == Phase.AwaitingApproval -> connectedByTap()
+            msg is Msg.Tap && !aborting && proceeded && phase == Phase.AwaitingApproval &&
+                (!sending || _state.value.linking) -> connectedByTap()
+            msg is Msg.Ready && _state.value.linking -> {
+                peerReady = true
+                startIfBothReady()
+            }
+            msg is Msg.Go && proceeded && _state.value.linking && !leads() -> countdown()
+            // Also honoured just after finishing, in case the two crossed.
+            msg is Msg.Abort && (_state.value.linking ||
+                (phase == Phase.Connected && SystemClock.elapsedRealtime() - connectedAt < 1500)) ->
+                abortLink(tell = false, again = msg.again)
             !sending && msg is Msg.Offer && offer == null &&
                 (phase == Phase.AwaitingApproval || phase == Phase.Connected) -> {
                 offer = msg

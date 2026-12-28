@@ -35,6 +35,12 @@ sealed interface Msg {
     data class SetTurbo(val on: Boolean) : Msg
     /** The sender is starting something new: drop what was kept for resuming. */
     data object Discard : Msg
+    /** This phone's screen is up and it can start the countdown. */
+    data object Ready : Msg
+    /** Start the countdown now. */
+    data object Go : Msg
+    /** Stop linking. [again] lets the phones relink as soon as they are brought back. */
+    data class Abort(val again: Boolean) : Msg
     /** A message type added by a newer version. Ignored so versions stay compatible. */
     data object Unknown : Msg
 }
@@ -84,6 +90,9 @@ object Protocol {
                 Msg.Refresh -> o.writeByte(16)
                 is Msg.SetTurbo -> { o.writeByte(17); o.writeBoolean(msg.on) }
                 Msg.Discard -> o.writeByte(18)
+                Msg.Ready -> o.writeByte(19)
+                Msg.Go -> o.writeByte(20)
+                is Msg.Abort -> { o.writeByte(21); o.writeBoolean(msg.again) }
                 Msg.Unknown -> o.writeByte(127)
                 is Msg.Hash -> { o.writeByte(11); o.writeInt(msg.index); o.writeUTF(msg.sha256) }
             }
@@ -119,6 +128,9 @@ object Protocol {
             16 -> Msg.Refresh
             17 -> Msg.SetTurbo(i.readBoolean())
             18 -> Msg.Discard
+            19 -> Msg.Ready
+            20 -> Msg.Go
+            21 -> Msg.Abort(i.readBoolean())
             else -> Msg.Unknown
         }
         require(msg == Msg.Unknown || i.read() == -1)

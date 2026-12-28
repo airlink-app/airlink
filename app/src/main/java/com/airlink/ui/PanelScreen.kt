@@ -47,7 +47,7 @@ import com.airlink.transfer.Phase
 import com.airlink.transfer.TransferController
 import com.airlink.transfer.UiState
 
-private enum class Screen { Setup, Choose, Pairing, Connected, Nearby, Visible, Code, Request, Working, Done }
+private enum class Screen { Hidden, Setup, Choose, Pairing, Connected, Nearby, Visible, Code, Request, Working, Done }
 
 /** The clear pop-up shown over whatever is on screen. */
 @Composable
@@ -79,6 +79,13 @@ fun PanelScreen(
 
     val screen = if (state.refreshing && state.pairing == null && state.phase != Phase.Done) {
         Screen.Connected
+    } else if (state.linking && (state.phase == Phase.Connecting || state.phase == Phase.AwaitingApproval)) {
+        when {
+            state.pairing != null -> Screen.Pairing
+            state.syncing -> Screen.Hidden
+            ready -> Screen.Choose
+            else -> Screen.Setup
+        }
     } else when (state.phase) {
         Phase.Idle -> when {
             state.pairing != null -> Screen.Pairing
@@ -86,8 +93,6 @@ fun PanelScreen(
             else -> Screen.Choose
         }
         Phase.Connected -> Screen.Connected
-        Phase.Connecting, Phase.AwaitingApproval ->
-            if (state.linking && state.pairing != null) Screen.Pairing else Screen.Working
         Phase.Discovering -> Screen.Nearby
         Phase.Advertising -> Screen.Visible
         Phase.Confirm -> Screen.Code
@@ -101,7 +106,7 @@ fun PanelScreen(
     AirLinkTheme(ClearPalette) {
         BackHandler {
             when {
-                screen == Screen.Pairing -> controller.dismissPairing()
+                screen == Screen.Pairing || screen == Screen.Hidden -> controller.dismissPairing()
                 screen == Screen.Working -> onHide()
                 idle -> onClose()
                 else -> controller.cancel()
@@ -122,7 +127,7 @@ fun PanelScreen(
         if (screen == Screen.Connected && burst.value < 1f) TapLight(burst.value, fading = true)
         if (screen == Screen.Pairing) {
             TapPairing(state, paired, controller)
-        } else Box(
+        } else if (screen != Screen.Hidden) Box(
             Modifier.fillMaxSize()
                 .clickable(remember { MutableInteractionSource() }, indication = null) { if (idle) onClose() }
                 .safeDrawingPadding().padding(12.dp),
@@ -184,7 +189,7 @@ fun PanelScreen(
                             Screen.Setup -> Setup(bluetoothOn, wifiOn, needsWifi, time, onBluetooth, onWifi, onClose)
                             Screen.Choose -> Choose(me, time, visibility, onVisibility, onSend, onReceive, onClose)
                             Screen.Nearby -> Nearby(state, paired, controller)
-                            Screen.Pairing -> Unit
+                            Screen.Pairing, Screen.Hidden -> Unit
                             Screen.Connected -> Connected(state, controller, onSend, onResumePending, onTurbo)
                             Screen.Visible -> Visible(state, me, controller)
                             Screen.Code -> Code(state, controller)
