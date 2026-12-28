@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.airlink.AirLinkApp
 import com.airlink.proximity.BleProximity
+import com.airlink.proximity.Haptics
 import com.airlink.core.Msg
 import com.airlink.core.Protocol
 import com.airlink.core.Speed
@@ -33,7 +34,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Offered, Transferring, Verifying, Done }
+enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Connected, Offered, Transferring, Verifying, Done }
+
+const val TAP_DURATION_MS = 3500L
 
 data class Peer(val id: String, val name: String, val tag: String, val version: Int)
 
@@ -58,6 +61,9 @@ data class UiState(
     val startedAt: Long = 0,
     val elapsedMs: Long = 0,
     val fileCount: Int = 0,
+    /** The phone being held close, while the pairing countdown runs. */
+    val pairing: Peer? = null,
+    val pairingStartedAt: Long = 0,
 )
 
 /**
@@ -67,6 +73,12 @@ data class UiState(
  * Note: this MVP talks to Nearby directly. Extract a Transport interface before adding a second transport.
  */
 class TransferController(private val context: Context) {
+    private companion object {
+        /** First version that understands tap pairing. */
+        const val TAP_VERSION = 8
+        const val TAP_MS = TAP_DURATION_MS
+    }
+
     private val client = Nearby.getConnectionsClient(context)
     private val store = FileStore(context)
     private val strategy = Strategy.P2P_POINT_TO_POINT
@@ -85,7 +97,7 @@ class TransferController(private val context: Context) {
 
     /** In paired-only mode the name is withheld and other phones hide us unless they saved us. */
     private fun advertisedName(): String {
-        val pairedOnly = armed && _visibility.value == Visibility.Paired
+        val pairedOnly = armed && _visibility.value == Visibility.Paired && !AirLinkApp.panelVisible
         val tag = "${identity.id.take(8)}~$version"
         return if (pairedOnly) "$tag~p|AirLink" else "$tag|${people.profile.value.name}"
     }
@@ -132,27 +144,127 @@ class TransferController(private val context: Context) {
     /** Tag of the phone that appears to be held close. */
     val nearest = _nearest.asStateFlow()
 
+    private val haptics = Haptics(context)
+    private var tapping = false
+    private var searching = false
+    private var armedPairedOnly = false
+    private var lastAttempt = 0L
+    private var skipTag: String? = null
+    private var skipSeenAt = 0L
+    private var lastTick = 0L
+    private var offering: Job? = null
+
     init {
-        // Keeps the beacon and scanner matched to what the app is doing, and off otherwise.
+        // Keeps advertising, discovery and the beacon matched to what the app is doing.
         CoroutineScope(Dispatchers.Main).launch {
             while (true) {
+                val open = AirLinkApp.panelVisible
                 if (ble.bluetoothOn) {
+                    tapMode(open && phase == Phase.Idle)
                     ble.advertise(armed || phase == Phase.Advertising, identity.id.take(8))
-                    val looking = phase == Phase.Discovering && AirLinkApp.panelVisible
+                    val looking = open && (phase == Phase.Discovering || phase == Phase.Idle)
                     ble.scan(looking)
-                    _nearest.value = if (looking) ble.closest() else null
+                    val close = if (looking) ble.closest() else null
+                    _nearest.value = close
+                    if (open && phase == Phase.Idle) watchForTap(close)
                 } else {
                     ble.reset()
+                    searching = false
                     _nearest.value = null
                 }
-                delay(if (phase == Phase.Discovering) 300 else 1000)
+                delay(if (open) 150 else 1000)
             }
         }
+    }
+
+    /** With the pop-up open and nothing going on, be findable and look around. */
+    private fun tapMode(on: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        val pairedOnly = _visibility.value == Visibility.Paired && !AirLinkApp.panelVisible
+        if (armed && phase == Phase.Idle &&
+            (pairedOnly != armedPairedOnly || (!on && _visibility.value == Visibility.Off))
+        ) {
+            disarm()
+        }
+        if (on) {
+            if (now - lastAttempt < 2500) return
+            lastAttempt = now
+            arm()
+            if (!searching) {
+                searching = true
+                client.startDiscovery(serviceId, discovery, DiscoveryOptions.Builder().setStrategy(strategy).build())
+                    .addOnFailureListener { searching = false }
+            }
+        } else if (searching && phase != Phase.Discovering) {
+            searching = false
+            client.stopDiscovery()
+        }
+    }
+
+    /** A countdown the person can abandon just by pulling the phones apart. */
+    private fun watchForTap(close: String?) {
+        val now = SystemClock.elapsedRealtime()
+        skipTag?.let {
+            if (close == it) skipSeenAt = now
+            if (now - skipSeenAt > 3000) skipTag = null
+        }
+        val target = _state.value.peers.firstOrNull { it.tag == close && it.tag != skipTag && it.version >= TAP_VERSION }
+        val current = _state.value.pairing
+        if (target == null) {
+            if (current != null) set { copy(pairing = null, pairingStartedAt = 0) }
+            return
+        }
+        if (current?.tag != target.tag) {
+            haptics.detected()
+            set { copy(pairing = target, pairingStartedAt = now) }
+            return
+        }
+        val held = now - _state.value.pairingStartedAt
+        if (held < TAP_MS && now - lastTick > 700) {
+            lastTick = now
+            haptics.tick()
+        }
+        // One side dials first. The other follows if nothing happens, in case the first is in the background.
+        val wait = if (identity.id.take(8) < target.tag) TAP_MS else TAP_MS + 2500
+        if (held >= wait) tapConnect(target)
+    }
+
+    private fun tapConnect(peer: Peer) {
+        skip(peer.tag)
+        endpoint = peer.id
+        tapping = true
+        searching = false
+        armed = false
+        client.stopDiscovery()
+        client.stopAdvertising()
+        set {
+            copy(phase = Phase.Connecting, sending = true, peerName = peer.name, pairing = null, pairingStartedAt = 0)
+        }
+        client.requestConnection(
+            advertisedName(), peer.id, lifecycle,
+            ConnectionOptions.Builder().setConnectionType(ConnectionType.DISRUPTIVE).build(),
+        ).addOnFailureListener { fail("Couldn't connect. Move apart and try again.", it) }
+    }
+
+    private fun skip(tag: String) {
+        skipTag = tag
+        skipSeenAt = SystemClock.elapsedRealtime()
+    }
+
+    fun dismissPairing() {
+        _state.value.pairing?.let { skip(it.tag) }
+        set { copy(pairing = null, pairingStartedAt = 0) }
+    }
+
+    private fun connectedByTap() {
+        haptics.connected()
+        set { copy(phase = Phase.Connected, sending = false, selected = emptyList(), total = 0) }
     }
 
     // ---- entry points from the UI ----
 
     fun select(uris: List<Uri>) {
+        if (phase == Phase.Connected) return sendOverConnection(uris)
         if (busy) return set { copy(message = "Finish or cancel the current transfer first.") }
         reset()
         if (uris.isEmpty()) return set { copy(phase = Phase.Done, message = "No readable files were shared.") }
@@ -167,7 +279,19 @@ class TransferController(private val context: Context) {
         }
     }
 
+    /** Already connected by tap: offer the files without reconnecting. */
+    private fun sendOverConnection(uris: List<Uri>) {
+        if (uris.isEmpty() || uris.size > Protocol.MAX_FILES) return
+        set { copy(phase = Phase.Preparing, sending = true) }
+        offering = scope.launch {
+            val files = uris.distinct().map { store.describe(it) }
+            set { copy(selected = files, total = files.sumOf { it.size ?: 0 }) }
+            offerFiles()
+        }
+    }
+
     fun discover() {
+        searching = false
         set { copy(phase = Phase.Discovering, sending = true, peers = emptyList(), message = "") }
         armed = false
         client.stopAdvertising()
@@ -197,8 +321,10 @@ class TransferController(private val context: Context) {
 
     /** Stays discoverable while idle, if the person turned that on. */
     fun arm() {
-        if (armed || phase != Phase.Idle || _visibility.value == Visibility.Off) return
+        val wanted = _visibility.value != Visibility.Off || AirLinkApp.panelVisible
+        if (armed || phase != Phase.Idle || !wanted) return
         armed = true
+        armedPairedOnly = _visibility.value == Visibility.Paired && !AirLinkApp.panelVisible
         client.startAdvertising(
             advertisedName(), serviceId, lifecycle,
             AdvertisingOptions.Builder().setStrategy(strategy).setConnectionType(ConnectionType.DISRUPTIVE).build(),
@@ -253,7 +379,11 @@ class TransferController(private val context: Context) {
         if (!iConfirmed || !peerConfirmed || proceeded) return
         proceeded = true
         people.save(other)
-        if (_state.value.sending) offerFiles() else set { copy(phase = Phase.AwaitingApproval) }
+        when {
+            tapping -> { send(Msg.Tap); connectedByTap() }
+            _state.value.sending -> offerFiles()
+            else -> set { copy(phase = Phase.AwaitingApproval) }
+        }
     }
 
     fun acceptOffer() {
@@ -276,6 +406,7 @@ class TransferController(private val context: Context) {
     }
 
     fun cancel() {
+        if (phase == Phase.Connected) return reset()
         if (endpoint != null && busy) {
             outgoing.keys.forEach { client.cancelPayload(it) }
             incomingFiles.keys.forEach { client.cancelPayload(it) }
@@ -308,6 +439,8 @@ class TransferController(private val context: Context) {
         release()
         endpoint = null
         armed = false
+        searching = false
+        lastAttempt = 0
         _state.value = UiState()
         // Posted, so a caller that immediately starts something else wins.
         scope.launch(Dispatchers.Main) { arm() }
@@ -320,6 +453,8 @@ class TransferController(private val context: Context) {
         inFlight.clear()
         nextIndex = 0
         fromStandby = false
+        tapping = false
+        offering = null
         incomingFiles.values.forEach { p -> p.asFile()?.asUri()?.let(store::discard) }
         incomingFiles.clear()
         incomingIndex.clear()
@@ -351,6 +486,7 @@ class TransferController(private val context: Context) {
         client.stopDiscovery()
         client.stopAdvertising()
         armed = false
+        searching = false
         release()
         val now = SystemClock.elapsedRealtime()
         set {
@@ -407,7 +543,12 @@ class TransferController(private val context: Context) {
                 return
             }
             endpoint = id
-            fromStandby = standby
+            fromStandby = standby && !AirLinkApp.panelVisible
+            if (standby) {
+                searching = false
+                client.stopDiscovery()
+                skip(parseAdvert(info.endpointName).tag)
+            }
             armed = false
             client.stopAdvertising()
             token = info.rawAuthenticationToken
@@ -415,6 +556,7 @@ class TransferController(private val context: Context) {
             set {
                 copy(
                     phase = Phase.Connecting, peerName = advert.name, peerVersion = advert.version,
+                    pairing = null, pairingStartedAt = 0,
                     code = info.authenticationDigits,
                 )
             }
@@ -455,7 +597,7 @@ class TransferController(private val context: Context) {
 
     private fun offerFiles() {
         set { copy(phase = Phase.Preparing) }
-        scope.launch {
+        offering = scope.launch {
             try {
                 prepared = _state.value.selected.map {
                     set { copy(currentFile = it.name) }
@@ -577,12 +719,26 @@ class TransferController(private val context: Context) {
                 peer = other
                 set { copy(peerName = other.name, peerAvatar = other.avatar) }
                 if (fromStandby) onIncoming()
+                if (!_state.value.sending && _state.value.pairing == null) haptics.detected()
                 send(Msg.Trust(people.isPaired(other.id)))
                 evaluateTrust()
             }
             msg is Msg.Trust -> { peerKnowsMe = msg.known; evaluateTrust() }
             msg is Msg.Confirm -> { peerConfirmed = true; proceedIfReady() }
-            !sending && msg is Msg.Offer && offer == null && phase == Phase.AwaitingApproval -> offer = msg
+            msg is Msg.Tap && !sending && proceeded && phase == Phase.AwaitingApproval -> connectedByTap()
+            !sending && msg is Msg.Offer && offer == null &&
+                (phase == Phase.AwaitingApproval || phase == Phase.Connected) -> {
+                offer = msg
+                set { copy(phase = Phase.AwaitingApproval) }
+            }
+            // Both chose files at once: the phone that dialled goes first.
+            sending && msg is Msg.Offer && offer == null && !tapping && proceeded && !starting &&
+                (phase == Phase.Preparing || phase == Phase.AwaitingApproval) -> {
+                offering?.cancel()
+                prepared = emptyList()
+                offer = msg
+                set { copy(phase = Phase.AwaitingApproval, sending = false, selected = emptyList()) }
+            }
             !sending && msg is Msg.Item && phase == Phase.AwaitingApproval -> addItem(msg)
             !sending && msg is Msg.Sending && accepted && msg.index in items -> {
                 incomingIndex[msg.payloadId] = msg.index

@@ -37,11 +37,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalView
 import kotlinx.coroutines.delay
 import com.airlink.transfer.Peer
+import com.airlink.transfer.TAP_DURATION_MS
 import com.airlink.transfer.Phase
 import com.airlink.transfer.TransferController
 import com.airlink.transfer.UiState
 
-private enum class Screen { Setup, Choose, Nearby, Visible, Code, Request, Working, Done }
+private enum class Screen { Setup, Choose, Pairing, Connected, Nearby, Visible, Code, Request, Working, Done }
 
 /** The clear pop-up shown over whatever is on screen. */
 @Composable
@@ -66,7 +67,12 @@ fun PanelScreen(
     val visibility by controller.visibility.collectAsStateWithLifecycle()
 
     val screen = when (state.phase) {
-        Phase.Idle -> if (ready) Screen.Choose else Screen.Setup
+        Phase.Idle -> when {
+            !ready -> Screen.Setup
+            state.pairing != null -> Screen.Pairing
+            else -> Screen.Choose
+        }
+        Phase.Connected -> Screen.Connected
         Phase.Discovering -> Screen.Nearby
         Phase.Advertising -> Screen.Visible
         Phase.Confirm -> Screen.Code
@@ -78,7 +84,13 @@ fun PanelScreen(
     val time = "%d:%02d".format(secondsLeft / 60, secondsLeft % 60)
 
     AirLinkTheme(ClearPalette) {
-        BackHandler { if (idle) onClose() else controller.cancel() }
+        BackHandler {
+            when {
+                screen == Screen.Pairing -> controller.dismissPairing()
+                idle -> onClose()
+                else -> controller.cancel()
+            }
+        }
         val rise = remember { Animatable(1f) }
         LaunchedEffect(Unit) { rise.animateTo(0f, spring(0.8f, 280f)) }
         val shape = RoundedCornerShape(44.dp)
@@ -90,6 +102,9 @@ fun PanelScreen(
                 .safeDrawingPadding().padding(12.dp),
             contentAlignment = Alignment.BottomCenter,
         ) {
+            if (screen == Screen.Pairing || screen == Screen.Connected) {
+                TapLight(if (screen == Screen.Pairing) state.pairingStartedAt else 0)
+            }
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 640.dp)
                     .graphicsLayer { translationY = rise.value * size.height }
@@ -125,6 +140,8 @@ fun PanelScreen(
                             Screen.Setup -> Setup(bluetoothOn, wifiOn, time, onBluetooth, onWifi, onClose)
                             Screen.Choose -> Choose(me, time, visibility, onVisibility, onSend, onReceive, onClose)
                             Screen.Nearby -> Nearby(state, paired, controller)
+                            Screen.Pairing -> Pairing(state, paired, controller)
+                            Screen.Connected -> Connected(state, controller, onSend)
                             Screen.Visible -> Visible(state, me, controller)
                             Screen.Code -> Code(state, controller)
                             Screen.Request -> Request(state, controller)
@@ -160,6 +177,7 @@ private fun Choose(
     onSend: () -> Unit, onReceive: () -> Unit, onClose: () -> Unit,
 ) {
     Header(me.name, "Ready to share", "ON $time", Color(0xFF248A3D))
+    Sub("Hold the top of your phone near another to pair", align = TextAlign.Center)
     Appear(0) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Action("Send", "Photos and files", up = true, Modifier.weight(1f), onSend)
@@ -281,6 +299,68 @@ private fun Nearby(state: UiState, paired: List<Person>, controller: TransferCon
         Secondary("Cancel", Modifier.weight(1f), controller::cancel)
         Secondary("Search again", Modifier.weight(1f), controller::discover)
     }
+}
+
+/** Soft rings of colour spilling from the top edge, where the two phones meet. */
+@Composable
+private fun TapLight(startedAt: Long) {
+    val wave by rememberInfiniteTransition(label = "light").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(1400, easing = LinearEasing)), label = "wave",
+    )
+    val burst = remember(startedAt) { Animatable(0f) }
+    LaunchedEffect(startedAt) {
+        burst.animateTo(1f, tween(if (startedAt > 0) TAP_DURATION_MS.toInt() else 900, easing = FastOutSlowInEasing))
+    }
+    val colours = listOf(Color(0xFF64D2FF), Color(0xFFBF5AF2), Color(0xFFFF9FCB))
+    Canvas(Modifier.fillMaxSize()) {
+        val origin = Offset(size.width / 2, 0f)
+        // Builds up while pairing; fades away after the connection is made.
+        val strength = if (startedAt > 0) 0.35f + 0.65f * burst.value else 1f - burst.value
+        val glow = size.width * (0.5f + burst.value)
+        drawCircle(
+            Brush.radialGradient(
+                listOf(Color.White.copy(alpha = 0.7f * strength), colours[0].copy(alpha = 0.35f * strength), Color.Transparent),
+                origin, glow,
+            ),
+            glow, origin,
+        )
+        colours.forEachIndexed { i, colour ->
+            val p = (wave + i / 3f) % 1f
+            drawCircle(
+                colour.copy(alpha = (1f - p) * 0.6f * strength), size.height * 0.75f * p, origin,
+                style = Stroke(3.dp.toPx() + 22.dp.toPx() * (1f - p)),
+            )
+        }
+    }
+}
+
+@Composable
+private fun Pairing(state: UiState, paired: List<Person>, controller: TransferController) {
+    val peer = state.pairing ?: return
+    val saved = paired.firstOrNull { it.id.startsWith(peer.tag) }
+    val progress = remember(state.pairingStartedAt) { Animatable(0f) }
+    LaunchedEffect(state.pairingStartedAt) {
+        progress.animateTo(1f, tween(TAP_DURATION_MS.toInt(), easing = LinearEasing))
+    }
+    Header(if (saved != null) "Connecting" else "Pairing", "Keep the phones together")
+    Ring(progress.value, 176.dp) { Avatar(peer.name, saved?.avatar, 116.dp) }
+    Label(peer.name, 24.sp, FontWeight.Bold, align = TextAlign.Center)
+    Phones(searching = false)
+    Sub("Move apart to cancel", align = TextAlign.Center)
+    Secondary("Not now", onClick = controller::dismissPairing)
+}
+
+@Composable
+private fun Connected(state: UiState, controller: TransferController, onSend: () -> Unit) {
+    val pop = remember { Animatable(0.3f) }
+    LaunchedEffect(Unit) { pop.animateTo(1f, spring(0.42f, 220f)) }
+    Box(Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value }) {
+        Avatar(state.peerName, state.peerAvatar, 120.dp)
+    }
+    Label("Connected", 15.sp, color = Green)
+    Label(state.peerName, 26.sp, FontWeight.Bold, align = TextAlign.Center)
+    Appear(0) { Primary("Send files", onClick = onSend) }
+    Appear(1) { Secondary("Done", onClick = controller::cancel) }
 }
 
 /** Two phones drifting together with a glow where they meet. */

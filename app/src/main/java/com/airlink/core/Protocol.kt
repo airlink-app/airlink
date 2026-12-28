@@ -24,6 +24,8 @@ sealed interface Msg {
     class Hello(val name: String, val publicKey: ByteArray, val signature: ByteArray, val avatar: ByteArray) : Msg
     data class Trust(val known: Boolean) : Msg
     data object Confirm : Msg
+    /** The connection was made by holding the phones together, with no files yet. */
+    data object Tap : Msg
     /** A message type added by a newer version. Ignored so versions stay compatible. */
     data object Unknown : Msg
 }
@@ -63,6 +65,7 @@ object Protocol {
                 }
                 is Msg.Trust -> { o.writeByte(9); o.writeBoolean(msg.known) }
                 Msg.Confirm -> o.writeByte(10)
+                Msg.Tap -> o.writeByte(12)
                 Msg.Unknown -> o.writeByte(127)
                 is Msg.Hash -> { o.writeByte(11); o.writeInt(msg.index); o.writeUTF(msg.sha256) }
             }
@@ -87,6 +90,7 @@ object Protocol {
             8 -> Msg.Hello(i.readUTF().take(30), i.readBlock(200), i.readBlock(200), i.readBlock(MAX_AVATAR))
             9 -> Msg.Trust(i.readBoolean())
             10 -> Msg.Confirm
+            12 -> Msg.Tap
             11 -> Msg.Hash(i.readInt(), i.readUTF()).also { require(SHA.matches(it.sha256)) }
             else -> Msg.Unknown
         }

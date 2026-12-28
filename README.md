@@ -79,3 +79,9 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Signal thresholds are uncalibrated and need testing on real phones. The device list is always available.
 - Not yet: NFC handoff, QR pairing, sending to several devices.
 - The beacon carries the same short, stable device tag as the Nearby name, so a phone can be recognized again.
+
+## New in 0.8.0: tap to pair
+- With the pop-up open on both phones, holding them close runs a 3.5 second pairing countdown; moving apart cancels.
+- Then either side can send over the same connection. First-time pairs still compare the code.
+- The phone is findable while the pop-up is open, even with Discovery off.
+- Tap pairing needs 0.8.0 on both phones.

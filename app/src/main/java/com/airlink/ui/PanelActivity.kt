@@ -13,6 +13,7 @@ import android.os.SystemClock
 import com.airlink.files.FileStore
 import com.airlink.people.Visibility
 import com.airlink.service.TransferService
+import com.airlink.transfer.Phase
 import java.io.File
 import android.provider.Settings
 import android.view.WindowManager
@@ -135,11 +136,12 @@ class PanelActivity : ComponentActivity() {
                 ready = false
             }
             val files = shared
-            if (ready && files != null && !controller.busy) {
+            val connected = controller.state.value.phase == Phase.Connected
+            if (ready && files != null && (!controller.busy || connected)) {
                 shared = null
                 controller.select(files)
             }
-            if (controller.busy) {
+            if (controller.busy && controller.state.value.phase != Phase.Connected) {
                 extend()
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             } else {
@@ -206,8 +208,9 @@ class PanelActivity : ComponentActivity() {
 
     private fun readShare(intent: Intent) {
         if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
-        if (controller.busy) return toast("Finish the current transfer first.")
-        controller.reset()
+        val connected = controller.state.value.phase == Phase.Connected
+        if (controller.busy && !connected) return toast("Finish the current transfer first.")
+        if (!connected) controller.reset()
         // Read both EXTRA_STREAM and ClipData; distinct() removes the duplicates.
         val uris = buildList {
             if (intent.action == Intent.ACTION_SEND) {

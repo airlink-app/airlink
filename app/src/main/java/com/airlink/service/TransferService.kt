@@ -112,7 +112,12 @@ class TransferService : Service() {
                 .build()
         }
         val percent = if (state.total > 0) (state.bytes * 100 / state.total).toInt() else 0
-        return builder.setContentTitle(if (state.sending) "Sending with AirLink" else "Receiving with AirLink")
+        val title = when {
+            state.phase == Phase.Connected -> "AirLink connected"
+            state.sending -> "Sending with AirLink"
+            else -> "Receiving with AirLink"
+        }
+        return builder.setContentTitle(title)
             .setContentText(state.peerName)
             .setProgress(100, percent, state.total == 0L)
             .addAction(Notification.Action.Builder(null, "Cancel", action(CANCEL, 0)).build())
