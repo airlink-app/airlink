@@ -51,7 +51,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Connected, Offered, Transferring, Verifying, Done }
+enum class Phase { Group, Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Connected, Offered, Transferring, Verifying, Done }
 
 /** The one-off animations. Both phones start each one from the same message. */
 enum class FxKind(val millis: Long) { Link(1700), Launch(1100), Arrive(1400), Accept(1400), Decline(1200) }
@@ -250,6 +250,25 @@ class TransferController(private val context: Context) {
     fun setGroupTest(on: Boolean) {
         people.groupTest = on
         reset()
+    }
+
+    /** Hosting a group. Guests use the ordinary one-to-one flow from their side. */
+    val group by lazy { GroupHost(client, store, identity, people, version, serviceId, ::play) }
+
+    fun startGroup() {
+        if (!people.groupTest) return
+        reset()
+        set { copy(phase = Phase.Group) }
+        group.start()
+    }
+
+    fun stopGroup() {
+        if (phase != Phase.Group) return
+        group.goodbye()
+        scope.launch {
+            delay(300)
+            reset()
+        }
     }
 
     private val _turbo = MutableStateFlow(people.turbo)
@@ -577,6 +596,7 @@ class TransferController(private val context: Context) {
     // ---- entry points from the UI ----
 
     fun select(uris: List<Uri>, sendNow: Boolean = false) {
+        if (phase == Phase.Group) return group.choose(uris)
         if (silent) reset()
         if (phase == Phase.Connected) return draft(uris, sendNow)
         if (busy) return set { copy(message = "Finish or cancel the current transfer first.") }
@@ -754,7 +774,7 @@ class TransferController(private val context: Context) {
                 turboReceive(info)
             }
             send(Msg.Accept)
-            delay(15_000)
+            delay(45_000)
             releaseHeld() // never stay held if the sender's signal is missed
         }
     }
@@ -960,6 +980,7 @@ class TransferController(private val context: Context) {
     }
 
     fun reset() {
+        if (phase == Phase.Group) group.clear()
         scope.cancel()
         scope = newScope()
         client.stopDiscovery()

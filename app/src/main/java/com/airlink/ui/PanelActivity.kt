@@ -187,7 +187,7 @@ class PanelActivity : ComponentActivity() {
                 delay(1500)
                 controller.refreshLink()
             }
-            val connected = phase == Phase.Connected
+            val connected = phase == Phase.Connected || phase == Phase.Group
             if (ready && files != null && (!controller.busy || connected)) {
                 shared = null
                 controller.select(files)
@@ -289,7 +289,7 @@ class PanelActivity : ComponentActivity() {
 
     private fun readShare(intent: Intent) {
         if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
-        val connected = controller.state.value.phase == Phase.Connected
+        val connected = controller.state.value.phase in listOf(Phase.Connected, Phase.Group)
         if (controller.busy && !connected) return toast("Finish the current transfer first.")
         if (!connected) controller.reset()
         // Read both EXTRA_STREAM and ClipData; distinct() removes the duplicates.

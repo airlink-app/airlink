@@ -139,6 +139,7 @@ class TransferService : Service() {
         val percent = if (state.total > 0) (state.bytes * 100 / state.total).toInt() else 0
         val title = when {
             state.phase == Phase.Connected -> "AirLink connected"
+            state.phase == Phase.Group -> "AirLink group"
             state.sending -> "Sending with AirLink"
             else -> "Receiving with AirLink"
         }

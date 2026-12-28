@@ -69,12 +69,12 @@ fun SettingsScreen(
             }
             Appear(2) {
                 Card {
-                    Label("Group send · speed test", 16.sp, FontWeight.SemiBold)
+                    Label("Group mode", 16.sp, FontWeight.SemiBold)
                     Pill("Connection mode", if (groupTest) "Group" else "Normal", if (groupTest) Green else null) {
                         groupTest = !groupTest
                         controller.setGroupTest(groupTest)
                     }
-                    Sub("Set both phones the same, then link again. The result of each send shows the speed.")
+                    Sub("Needed for group send. Set every phone the same. The result of each send shows the speed.")
                 }
             }
             Appear(2) {

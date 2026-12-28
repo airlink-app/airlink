@@ -155,3 +155,8 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 ## 0.19.0: group send, step 1
 - Temporary switch in the app: Normal (point to point) or Group (star) connection mode, to compare speed.
 - Group sending itself is not built yet.
+
+## 0.20.0: group send (first version, Group mode only)
+- Host taps Group send; up to 3 phones join by touching it; same files to all who accept, at the same time.
+- Guests answer within 30 s. The host does not resume an interrupted group send.
+- Automatic host detection by touch is not built. Not yet tested on devices.

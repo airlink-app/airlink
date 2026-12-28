@@ -47,7 +47,7 @@ import com.airlink.transfer.Phase
 import com.airlink.transfer.TransferController
 import com.airlink.transfer.UiState
 
-private enum class Screen { Hidden, Launch, Setup, Choose, Pairing, Connected, Nearby, Visible, Code, Request, Working, Done }
+private enum class Screen { Hidden, Launch, Group, Setup, Choose, Pairing, Connected, Nearby, Visible, Code, Request, Working, Done }
 
 /** The clear pop-up shown over whatever is on screen. */
 @Composable
@@ -76,7 +76,9 @@ fun PanelScreen(
     val paired by controller.people.paired.collectAsStateWithLifecycle()
     val visibility by controller.visibility.collectAsStateWithLifecycle()
 
-    val screen = if (state.launching) {
+    val screen = if (state.phase == Phase.Group) {
+        Screen.Group
+    } else if (state.launching) {
         Screen.Launch
     } else if (state.refreshing && state.pairing == null && state.phase != Phase.Done) {
         Screen.Connected
@@ -108,6 +110,7 @@ fun PanelScreen(
         BackHandler {
             when {
                 screen == Screen.Pairing || screen == Screen.Hidden -> controller.dismissPairing()
+                screen == Screen.Group -> controller.stopGroup()
                 screen == Screen.Working || (screen == Screen.Launch && state.committed) -> onHide()
                 idle -> onClose()
                 else -> controller.cancel()
@@ -196,9 +199,13 @@ fun PanelScreen(
                     ) {
                         when (target) {
                             Screen.Setup -> Setup(bluetoothOn, wifiOn, needsWifi, time, onBluetooth, onWifi, onClose)
-                            Screen.Choose -> Choose(me, time, visibility, state.linking, onVisibility, onSend, onReceive, onClose)
+                            Screen.Choose -> Choose(
+                                me, time, visibility, state.linking, onVisibility, onSend, onReceive, onClose,
+                                if (controller.people.groupTest) controller::startGroup else null,
+                            )
                             Screen.Nearby -> Nearby(state, paired, controller)
                             Screen.Pairing, Screen.Hidden, Screen.Launch -> Unit
+                            Screen.Group -> Group(controller, onSend)
                             Screen.Connected -> Connected(state, controller, onSend, onResumePending, onSendUpdate)
                             Screen.Visible -> Visible(state, me, controller)
                             Screen.Code -> Code(state, controller)
@@ -257,7 +264,7 @@ private fun Setup(
 @Composable
 private fun Choose(
     me: Person, time: String, visibility: Visibility, linking: Boolean, onVisibility: (Visibility) -> Unit,
-    onSend: () -> Unit, onReceive: () -> Unit, onClose: () -> Unit,
+    onSend: () -> Unit, onReceive: () -> Unit, onClose: () -> Unit, onGroup: (() -> Unit)?,
 ) {
     Header(me.name, "Ready to share", "ON $time", Color(0xFF248A3D))
     Card {
@@ -273,6 +280,7 @@ private fun Choose(
             Action("Receive", "Be visible", up = false, Modifier.weight(1f), onReceive)
         }
     }
+    if (onGroup != null) Primary("Group send", onClick = onGroup)
     Appear(1) {
         Card {
             Label("Discovery", 16.sp, FontWeight.SemiBold)
@@ -422,6 +430,7 @@ private fun Connected(
             Appear(0) { Primary("Select files", onClick = onSend) }
         }
         if (state.peerVersion < controller.version) Secondary("Send them the update", onClick = onSendUpdate)
+        if (controller.people.groupTest) Secondary("Start a group instead", onClick = controller::startGroup)
         Appear(1) { Secondary("Unlink", onClick = controller::cancel) }
     }
 }
