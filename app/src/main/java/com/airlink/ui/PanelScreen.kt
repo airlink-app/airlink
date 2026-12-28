@@ -68,6 +68,7 @@ fun PanelScreen(
     onAccept: () -> Unit,
     needsWifi: Boolean,
     onHide: () -> Unit,
+    onResume: () -> Unit,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val me by controller.people.profile.collectAsStateWithLifecycle()
@@ -185,7 +186,7 @@ fun PanelScreen(
                             Screen.Code -> Code(state, controller)
                             Screen.Request -> Request(state, controller, onAccept)
                             Screen.Working -> Working(state, controller, onHide)
-                            Screen.Done -> Done(state, controller, onClose, onSendUpdate)
+                            Screen.Done -> Done(state, controller, onClose, onSendUpdate, onResume)
                         }
                     }
                 }
@@ -441,6 +442,7 @@ private fun Request(state: UiState, controller: TransferController, onAccept: ()
     Appear(0) { Avatar(state.peerName, state.peerAvatar, 92.dp) }
     Label(state.peerName, 22.sp, FontWeight.Bold, align = TextAlign.Center)
     Sub("wants to send ${state.incoming.size} file(s) · ${fileSize(state.total)}", align = TextAlign.Center)
+    if (state.resumed > 0) Label("Resumes: ${fileSize(state.resumed)} already received", 13.sp, color = Green)
     state.incoming.take(4).forEachIndexed { index, item ->
         Appear(index + 1) { Pill(item.name, fileSize(item.size)) }
     }
@@ -547,6 +549,7 @@ private fun Stat(name: String, value: String) {
 @Composable
 private fun Done(
     state: UiState, controller: TransferController, onClose: () -> Unit, onSendUpdate: () -> Unit,
+    onResume: () -> Unit,
 ) {
     val draw = remember { Animatable(0f) }
     val pop = remember { Animatable(0.4f) }
@@ -579,7 +582,7 @@ private fun Done(
     if (state.success) Label("Transfer complete", 24.sp, FontWeight.Bold)
     Label(state.message, 17.sp, FontWeight.Bold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center, lines = 4)
     if (state.elapsedMs > 0) {
-        val rate = if (state.success && state.total > 0) state.total * 1000 / state.elapsedMs.coerceAtLeast(1) else 0L
+        val rate = if (state.success && state.total > 0) (state.total - state.resumed) * 1000 / state.elapsedMs.coerceAtLeast(1) else 0L
         Sub(
             "Time: ${duration(state.elapsedMs)}" +
                 if (rate > 0) " · ${fileSize(state.total)} at ${fileSize(rate)}/s" else "",
@@ -592,6 +595,14 @@ private fun Done(
         Secondary("Send them the update", onClick = onSendUpdate)
     } else if (state.peerVersion > controller.version) {
         Sub("${state.peerName} has a newer AirLink. Ask them to send it to you.", align = TextAlign.Center)
+    }
+    if (state.resumable) {
+        Sub(
+            if (state.sending) "Keep the other phone on AirLink, then resume."
+            else "Tap Resume, then ask the sender to resume too.",
+            align = TextAlign.Center,
+        )
+        Primary("Resume", onClick = onResume)
     }
     Primary("Done", onClick = onClose)
     Secondary("Share more", onClick = controller::reset)

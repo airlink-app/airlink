@@ -12,6 +12,7 @@ import com.airlink.proximity.BleProximity
 import com.airlink.proximity.Haptics
 import com.airlink.core.Msg
 import com.airlink.core.Protocol
+import com.airlink.core.ResumeStore
 import com.airlink.core.Speed
 import com.airlink.core.SpeedMeter
 import com.airlink.core.deviceId
@@ -29,6 +30,8 @@ import com.airlink.service.TransferService
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.*
 import kotlinx.coroutines.*
+import java.io.File
+import java.io.InputStream
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -68,6 +71,11 @@ data class UiState(
     val pairingStartedAt: Long = 0,
     /** This connection was started by holding the phones together. */
     val linking: Boolean = false,
+    val peerId: String = "",
+    /** Bytes that were already there from an interrupted attempt. */
+    val resumed: Long = 0,
+    /** The transfer was cut off and can be continued. */
+    val resumable: Boolean = false,
 )
 
 /**
@@ -81,6 +89,10 @@ class TransferController(private val context: Context) {
         /** First version that understands tap pairing. */
         const val TAP_VERSION = 8
         const val TAP_MS = TAP_DURATION_MS
+        /** First version that can continue an interrupted transfer. */
+        const val RESUME_VERSION = 13
+        /** Smaller files are simply sent again. */
+        const val STREAM_MIN = 20L * 1024 * 1024
     }
 
     private val client = Nearby.getConnectionsClient(context)
@@ -164,9 +176,15 @@ class TransferController(private val context: Context) {
     private var tapAttempts = 0
     /** A paired device chosen in the Share menu: connect as soon as it shows up. */
     private var preferred: String? = null
+    private val resumeStore = ResumeStore(File(context.filesDir, "resume"))
+    private val offsets = mutableMapOf<Int, Long>()
+    /** Receiver: files saved in an earlier attempt, with the hash they must still match. */
+    private val alreadySaved = mutableMapOf<Int, String>()
+    private val reading = mutableMapOf<Long, InputStream>()
     private var dialedAt = 0L
 
     init {
+        CoroutineScope(Dispatchers.IO).launch { resumeStore.prune(24 * 60 * 60_000L) }
         // Keeps advertising, discovery and the beacon matched to what the app is doing.
         CoroutineScope(Dispatchers.Main).launch {
             while (true) {
@@ -484,13 +502,49 @@ class TransferController(private val context: Context) {
         if (phase != Phase.Offered) return
         // Each file exists twice for a moment: the Nearby payload and the published copy.
         val largest = items.values.maxOf { it.size }
-        if (!store.hasSpaceFor(request.totalBytes + largest)) {
+        val already = offsets.values.sum()
+        if (!store.hasSpaceFor(request.totalBytes - already + largest)) {
             send(Msg.Reject)
             return finish("Not enough free storage for these files.")
         }
         accepted = true
         startTransfer()
+        offsets.forEach { (index, offset) -> send(Msg.Resume(index, offset)) }
+        doneBytes = already
         send(Msg.Accept)
+    }
+
+    private val canResume get() = _state.value.peerVersion >= RESUME_VERSION
+
+    private fun resumeKey(index: Int): String {
+        val item = items.getValue(index)
+        return resumeStore.key(peer!!.id, index, item.name, item.size)
+    }
+
+    /** Receiver: works out what an earlier, interrupted attempt already delivered. */
+    private fun planResume() {
+        offsets.clear()
+        alreadySaved.clear()
+        if (!canResume) return
+        for ((index, item) in items) {
+            val key = resumeKey(index)
+            val saved = resumeStore.done(key)
+            if (saved != null && store.exists(saved.location)) {
+                alreadySaved[index] = saved.sha256
+                offsets[index] = item.size
+            } else if (item.size >= STREAM_MIN) {
+                resumeStore.offset(key, item.size).takeIf { it > 0 }?.let { offsets[index] = it }
+            }
+        }
+    }
+
+    /** After an interruption: the sender reconnects to the same phone, the receiver becomes visible. */
+    fun resumeTransfer() {
+        val last = _state.value
+        if (!last.resumable) return
+        if (!last.sending) return receive()
+        select(last.selected.map { it.uri })
+        if (last.peerId.isNotEmpty()) prefer(last.peerId)
     }
 
     fun rejectOffer() {
@@ -550,6 +604,11 @@ class TransferController(private val context: Context) {
         tapAttempts = 0
         preferred = null
         offering = null
+        // Closing unblocks the readers; what they already wrote stays for next time.
+        reading.values.forEach { runCatching { it.close() } }
+        reading.clear()
+        offsets.clear()
+        alreadySaved.clear()
         incomingFiles.values.forEach { p -> p.asFile()?.asUri()?.let(store::discard) }
         incomingFiles.clear()
         incomingIndex.clear()
@@ -582,11 +641,12 @@ class TransferController(private val context: Context) {
         client.stopAdvertising()
         armed = false
         searching = false
+        val cutOff = !success && (phase == Phase.Transferring || phase == Phase.Verifying)
         release()
         val now = SystemClock.elapsedRealtime()
         set {
             copy(
-                phase = Phase.Done, message = message, success = success,
+                phase = Phase.Done, message = message, success = success, resumable = cutOff,
                 elapsedMs = if (startedAt > 0) now - startedAt else 0,
             )
         }
@@ -703,7 +763,7 @@ class TransferController(private val context: Context) {
 
         override fun onDisconnected(id: String) {
             if (id != endpoint || phase == Phase.Done) return
-            if (!retryTap()) fail("The connection was lost. Nothing partial was saved.")
+            if (!retryTap()) fail("The connection was lost. Only complete, checked files were saved.")
         }
     }
 
@@ -744,12 +804,23 @@ class TransferController(private val context: Context) {
     private fun sendFile(index: Int) {
         val file = prepared[index]
         try {
-            val descriptor = store.openForSend(file)
-            val payload = Payload.fromFile(descriptor)
-            descriptors[payload.id] = descriptor
-            outgoing[payload.id] = index
-            send(Msg.Sending(index, payload.id))
-            client.sendPayload(endpoint!!, payload).addOnFailureListener { fail("Couldn't send the file.", it) }
+            val offset = offsets[index] ?: 0L
+            // The receiver has the whole file already: only its hash is needed to confirm that.
+            if (offset < file.size || file.size == 0L) {
+                val descriptor = store.openForSend(file)
+                // Large files go as a stream, which can start partway through.
+                val payload = if (canResume && file.size >= STREAM_MIN) {
+                    val input = ParcelFileDescriptor.AutoCloseInputStream(descriptor)
+                    input.channel.position(offset)
+                    Payload.fromStream(input)
+                } else {
+                    Payload.fromFile(descriptor)
+                }
+                descriptors[payload.id] = descriptor
+                outgoing[payload.id] = index
+                send(Msg.Sending(index, payload.id))
+                client.sendPayload(endpoint!!, payload).addOnFailureListener { fail("Couldn't send the file.", it) }
+            }
             scope.launch {
                 try {
                     send(Msg.Hash(index, store.hash(file)))
@@ -772,9 +843,14 @@ class TransferController(private val context: Context) {
             when (payload.type) {
                 Payload.Type.BYTES -> payload.asBytes()?.let(Protocol::decode)?.let(::handle)
                     ?: fail("These AirLink versions can't work together. Update both phones.")
-                Payload.Type.FILE -> {
+                Payload.Type.FILE, Payload.Type.STREAM -> {
                     // Files are only allowed after the person has accepted the offer.
-                    if (accepted) incomingFiles[payload.id] = payload else client.cancelPayload(payload.id)
+                    if (accepted) {
+                        incomingFiles[payload.id] = payload
+                        readStream(payload.id)
+                    } else {
+                        client.cancelPayload(payload.id)
+                    }
                 }
                 else -> client.cancelPayload(payload.id)
             }
@@ -794,18 +870,18 @@ class TransferController(private val context: Context) {
                         val index = outgoing.remove(pid)!!
                         runCatching { descriptors.remove(pid)?.close() }
                         inFlight.remove(pid)
-                        doneBytes += prepared[index].size
+                        doneBytes += prepared[index].size - (offsets[index] ?: 0)
                         progress(force = true)
                         sendQueued()
                         if (outgoing.isEmpty() && phase == Phase.Transferring) set { copy(phase = Phase.Verifying) }
-                    } else if (arrived.add(pid)) {
+                    } else if (incomingFiles[pid]?.type == Payload.Type.FILE && arrived.add(pid)) {
                         inFlight.remove(pid)
                         doneBytes += update.totalBytes.coerceAtLeast(0)
                         progress(force = true)
                         verify(pid)
                     }
                 }
-                else -> fail("The file transfer was interrupted. Nothing partial was saved.")
+                else -> fail("The file transfer was interrupted.")
             }
         }
     }
@@ -816,7 +892,9 @@ class TransferController(private val context: Context) {
         if (!force && now - lastProgress < 200) return
         lastProgress = now
         val bytes = (doneBytes + inFlight.values.sum()).coerceAtMost(_state.value.total)
-        val speed = meter?.sample(bytes, _state.value.total, now)
+        // Speed counts only what travelled this time, never bytes kept from before.
+        val resumed = offsets.values.sum()
+        val speed = meter?.sample((bytes - resumed).coerceAtLeast(0), _state.value.total - resumed, now)
         set { copy(bytes = bytes, speed = speed) }
     }
 
@@ -835,7 +913,7 @@ class TransferController(private val context: Context) {
                     sendHello()
                 }
                 peer = other
-                set { copy(peerName = other.name, peerAvatar = other.avatar) }
+                set { copy(peerName = other.name, peerAvatar = other.avatar, peerId = other.id) }
                 if (fromStandby && !_state.value.linking) onIncoming()
                 if (!_state.value.sending && _state.value.pairing == null) haptics.detected()
                 send(Msg.Trust(people.isPaired(other.id)))
@@ -860,6 +938,7 @@ class TransferController(private val context: Context) {
             !sending && msg is Msg.Item && phase == Phase.AwaitingApproval -> addItem(msg)
             !sending && msg is Msg.Sending && accepted && msg.index in items -> {
                 incomingIndex[msg.payloadId] = msg.index
+                readStream(msg.payloadId)
                 verify(msg.payloadId)
             }
             sending && msg is Msg.Accept && phase == Phase.AwaitingApproval && prepared.isNotEmpty() && !starting -> {
@@ -868,9 +947,14 @@ class TransferController(private val context: Context) {
                     // Give the Wi-Fi upgrade a moment so the first file doesn't crawl over Bluetooth.
                     withTimeoutOrNull(12_000) { quality.first { it == BandwidthInfo.Quality.HIGH } }
                     startTransfer()
+                    doneBytes = offsets.values.sum()
+                    set { copy(bytes = doneBytes, resumed = doneBytes) }
                     sendQueued()
                 }
             }
+            sending && msg is Msg.Resume && !starting && msg.index in prepared.indices &&
+                msg.offset <= prepared[msg.index].size -> offsets[msg.index] = msg.offset
+            !sending && msg is Msg.Hash && accepted && msg.index in alreadySaved -> confirmSaved(msg.index, msg.sha256)
             !sending && msg is Msg.Hash && accepted && msg.index in items -> {
                 hashes[msg.index] = msg.sha256
                 incomingIndex.filterValues { it == msg.index }.keys.toList().forEach(::verify)
@@ -892,11 +976,55 @@ class TransferController(private val context: Context) {
         items[item.index] = item
         if (items.size < request.count) return
         if (items.values.sumOf { it.size } != request.totalBytes) return fail("The file list was inconsistent.")
+        planResume()
         set {
             copy(
                 phase = Phase.Offered, incoming = items.toSortedMap().values.toList(),
-                total = request.totalBytes, fileCount = request.count,
+                total = request.totalBytes, fileCount = request.count, resumed = offsets.values.sum(),
             )
+        }
+    }
+
+    private fun confirmSaved(index: Int, sha256: String) {
+        val ok = alreadySaved.remove(index) == sha256
+        send(Msg.Result(index, ok))
+        if (!ok) {
+            resumeStore.forget(resumeKey(index))
+            return fail("A file changed since last time. Send it again.")
+        }
+        fileSaved()
+    }
+
+    private fun fileSaved() {
+        set { copy(verified = verified + 1) }
+        if (_state.value.verified < items.size) return
+        items.keys.forEach { resumeStore.forget(resumeKey(it)) }
+        finish("Saved ${items.size} file(s) to Downloads/AirLink", success = true)
+    }
+
+    /** Writes an incoming stream into its partial file, once both the stream and its index are known. */
+    private fun readStream(pid: Long) {
+        val index = incomingIndex[pid] ?: return
+        val payload = incomingFiles[pid]?.takeIf { it.type == Payload.Type.STREAM } ?: return
+        if (pid in reading) return
+        val input = payload.asStream()?.asInputStream() ?: return fail("The received file was missing.")
+        reading[pid] = input
+        val size = items.getValue(index).size
+        val key = resumeKey(index)
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { resumeStore.append(input, key, size) { ensureActive() } }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                return@launch fail("The file transfer was interrupted.", e)
+            }
+            runCatching { input.close() }
+            inFlight.remove(pid)
+            doneBytes += size - (offsets[index] ?: 0)
+            progress(force = true)
+            arrived += pid
+            verify(pid)
         }
     }
 
@@ -905,26 +1033,30 @@ class TransferController(private val context: Context) {
         val index = incomingIndex[pid] ?: return
         if (pid !in arrived) return
         val sha = hashes[index] ?: return
-        val uri = incomingFiles.remove(pid)?.asFile()?.asUri() ?: return fail("The received file was missing.")
+        val payload = incomingFiles.remove(pid) ?: return
+        val key = resumeKey(index)
+        val partial = if (payload.type == Payload.Type.STREAM) resumeStore.partial(key) else null
+        val uri = partial?.let(Uri::fromFile) ?: payload.asFile()?.asUri()
+            ?: return fail("The received file was missing.")
         incomingIndex.remove(pid)
         arrived.remove(pid)
+        reading.remove(pid)
         val item = items.getValue(index)
         if (doneBytes >= _state.value.total) set { copy(phase = Phase.Verifying) }
         scope.launch {
-            val ok = try {
+            val saved = try {
                 saving.withLock { store.verifyAndPublish(uri, item, sha) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.w("AirLink", "Save failed", e)
-                false
+                null
             }
-            send(Msg.Result(index, ok))
-            if (!ok) return@launch fail("A file failed verification or couldn't be saved. It was discarded.")
-            set { copy(verified = verified + 1) }
-            if (_state.value.verified == items.size) {
-                finish("Saved ${items.size} file(s) to Downloads/AirLink", success = true)
-            }
+            partial?.delete()
+            send(Msg.Result(index, saved != null))
+            if (saved == null) return@launch fail("A file failed verification or couldn't be saved. It was discarded.")
+            if (canResume) resumeStore.markDone(key, sha, saved.toString())
+            fileSaved()
         }
     }
 }

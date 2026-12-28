@@ -26,6 +26,8 @@ sealed interface Msg {
     data object Confirm : Msg
     /** The connection was made by holding the phones together, with no files yet. */
     data object Tap : Msg
+    /** The receiver already has the first [offset] bytes of file [index]. */
+    data class Resume(val index: Int, val offset: Long) : Msg
     /** A message type added by a newer version. Ignored so versions stay compatible. */
     data object Unknown : Msg
 }
@@ -66,6 +68,7 @@ object Protocol {
                 is Msg.Trust -> { o.writeByte(9); o.writeBoolean(msg.known) }
                 Msg.Confirm -> o.writeByte(10)
                 Msg.Tap -> o.writeByte(12)
+                is Msg.Resume -> { o.writeByte(13); o.writeInt(msg.index); o.writeLong(msg.offset) }
                 Msg.Unknown -> o.writeByte(127)
                 is Msg.Hash -> { o.writeByte(11); o.writeInt(msg.index); o.writeUTF(msg.sha256) }
             }
@@ -91,6 +94,7 @@ object Protocol {
             9 -> Msg.Trust(i.readBoolean())
             10 -> Msg.Confirm
             12 -> Msg.Tap
+            13 -> Msg.Resume(i.readInt(), i.readLong()).also { require(it.index in 0 until MAX_FILES && it.offset >= 0) }
             11 -> Msg.Hash(i.readInt(), i.readUTF()).also { require(SHA.matches(it.sha256)) }
             else -> Msg.Unknown
         }

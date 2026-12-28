@@ -109,6 +109,7 @@ class PanelActivity : ComponentActivity() {
                 needsWifi = needsWifi,
                 onReceive = { extend(); withWifi { controller.receive() } },
                 onHide = ::hidePanel,
+                onResume = { extend(); withWifi { controller.resumeTransfer() } },
                 onClose = ::close,
                 onSendUpdate = ::sendApp,
                 onVisibility = ::changeVisibility,

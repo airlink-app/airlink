@@ -79,7 +79,9 @@ class TransferService : Service() {
             updateBar(controller.state.value)
             // A finished request nobody looked at must not block the next one.
             unseen = if (phase == Phase.Done && !AirLinkApp.panelVisible) unseen + 1 else 0
-            if (unseen > 20) controller.reset()
+            // Keep a sender's Resume button around for ten minutes.
+            val last = controller.state.value
+            if (unseen > (if (last.resumable && last.sending) 1200 else 20)) controller.reset()
             manager.notify(1, notification(controller))
             delay(500)
         }

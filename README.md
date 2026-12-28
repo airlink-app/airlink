@@ -104,3 +104,9 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Paired devices appear directly in the system Share menu. (Apps can't add buttons inside Gallery or Files.)
 - Hold for 3 seconds to cancel. Swipe down or press back to hide; a bar at the bottom brings it back.
 - Speed tips and the measured average speed. Receive now asks for Wi-Fi first.
+
+## New in 0.13.0: resume interrupted transfers
+- Files of 20 MB or more are sent as streams and continue from the byte where they stopped.
+  Smaller files already saved are not sent again. Every file is still SHA-256 checked before saving.
+- Needs 0.13.0 on both phones. Partial data is kept for 24 hours.
+- Stream throughput has not been compared with the previous file payloads.

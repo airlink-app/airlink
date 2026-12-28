@@ -85,7 +85,7 @@ class FileStore(private val context: Context) {
      * Copies the received payload into a hidden (pending) entry in Downloads/AirLink and publishes it
      * only if size and SHA-256 match. MediaStore renames duplicates, so nothing is overwritten.
      */
-    suspend fun verifyAndPublish(payload: Uri, expected: Msg.Item, sha256: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun verifyAndPublish(payload: Uri, expected: Msg.Item, sha256: String): Uri? = withContext(Dispatchers.IO) {
         val name = safeFileName(expected.name)
         val mime = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
@@ -112,8 +112,11 @@ class FileStore(private val context: Context) {
             if (!published && target != null) resolver.delete(target, null, null)
             discard(payload)
         }
-        published
+        if (published) target else null
     }
+
+    fun exists(location: String): Boolean =
+        runCatching { resolver.openInputStream(Uri.parse(location))?.use { true } == true }.getOrDefault(false)
 
     fun discard(payload: Uri) {
         runCatching { resolver.delete(payload, null, null) }
