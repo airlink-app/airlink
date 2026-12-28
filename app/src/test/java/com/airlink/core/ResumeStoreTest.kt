@@ -10,6 +10,17 @@ import org.junit.rules.TemporaryFolder
 import java.io.IOException
 
 class ResumeStoreTest {
+    @Test fun aNewSessionDropsOnlyThatSendersProgress() {
+        val store = ResumeStore(java.nio.file.Files.createTempDirectory("resume").toFile())
+        val mine = store.key("alice", 0, "a", 10)
+        val other = store.key("bob", 0, "a", 10)
+        store.partial(mine).writeText("123")
+        store.partial(other).writeText("123")
+        store.forgetSender("alice")
+        org.junit.Assert.assertFalse(store.partial(mine).exists())
+        org.junit.Assert.assertTrue(store.partial(other).exists())
+    }
+
     @get:Rule val folder = TemporaryFolder()
     private val data = ByteArray(2_000_003) { (it % 249).toByte() }
 

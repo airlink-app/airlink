@@ -120,3 +120,10 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 ## 0.14.1: Turbo setup fixes
 - Falls back to a system-named Wi-Fi Direct group, clears leftovers, retries joining, waits longer.
 - A failure now names the step and reason. Not yet verified on devices.
+
+## 0.15.0: linking and resume
+- Fixed: linked phones fell back to the linking screen when sending; tap retry cancelled itself; a result screen blocked relinking.
+- Links within the 3 s animation or goes back (up to 1.5 s more if already mid-handshake).
+- Unfinished sends survive restarts (7 days): Resume or Start new. Files under 20 MB that hadn't finished are sent again.
+- The link refreshes itself when Wi-Fi comes on. Turbo is chosen on the linked screen.
+- Not yet verified on devices.

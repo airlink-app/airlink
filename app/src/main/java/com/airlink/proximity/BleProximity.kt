@@ -45,7 +45,7 @@ class BleProximity(context: Context) {
 
     fun closest(): String? = closeness.closest(SystemClock.elapsedRealtime())
 
-    fun anyNearby() = closeness.anyAbove(-70.0, SystemClock.elapsedRealtime())
+    fun anyNearby() = closeness.anyAbove(-80.0, SystemClock.elapsedRealtime())
 
     fun movedAway(tag: String) = closeness.movedAway(tag, SystemClock.elapsedRealtime())
 

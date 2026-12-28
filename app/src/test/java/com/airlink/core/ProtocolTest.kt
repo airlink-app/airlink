@@ -13,7 +13,7 @@ class ProtocolTest {
     @Test fun messagesRoundTrip() {
         listOf(
             Msg.Offer(2, 5_000_000_000L), Msg.Item(1, "été 📷.jpg", "image/jpeg", 42), Msg.Hash(1, sha),
-            Msg.Accept, Msg.Reject, Msg.Sending(0, -99L), Msg.Result(3, false), Msg.Cancel, Msg.Tap, Msg.Resume(2, 5_000_000_000L), Msg.TurboFailed,
+            Msg.Accept, Msg.Reject, Msg.Sending(0, -99L), Msg.Result(3, false), Msg.Cancel, Msg.Tap, Msg.Resume(2, 5_000_000_000L), Msg.TurboFailed, Msg.Refresh, Msg.SetTurbo(true), Msg.Discard,
         ).forEach { assertEquals(it, Protocol.decode(Protocol.encode(it))) }
     }
 

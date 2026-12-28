@@ -51,6 +51,7 @@ class PanelActivity : ComponentActivity() {
     private var shareTarget: String? = null
     /** Opened by holding phones together: close again if that is abandoned. */
     private var openedByTap = false
+    private var wifiWasOff = false
     private var pendingVisibility: Visibility? = null
     private var needsWifi by mutableStateOf(false)
     private var wifiAsked = false
@@ -81,6 +82,10 @@ class PanelActivity : ComponentActivity() {
 
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         extend()
+        // Lets an unfinished send be read again after a restart, where Android allows it.
+        uris.forEach {
+            runCatching { contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
         if (uris.isNotEmpty()) controller.select(uris)
     }
 
@@ -113,6 +118,22 @@ class PanelActivity : ComponentActivity() {
                 onClose = ::close,
                 onSendUpdate = ::sendApp,
                 onVisibility = ::changeVisibility,
+                onResumePending = {
+                    extend()
+                    withWifi {
+                        if (!controller.resumePending()) {
+                            toast("Pick the same files again. What already arrived is kept.")
+                            picker.launch(arrayOf("*/*"))
+                        }
+                    }
+                },
+                onTurbo = {
+                    extend()
+                    withWifi {
+                        if (locationOn()) controller.toggleTurbo()
+                        else startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                    }
+                },
             )
         }
         if (savedInstanceState == null) {
@@ -165,6 +186,14 @@ class PanelActivity : ComponentActivity() {
                 wifiAsked = true
                 promptWifi()
             }
+            // If Wi-Fi comes on after linking, reconnect quietly so the link gets fast.
+            if (phase == Phase.Idle) wifiWasOff = false
+            if (!wifiOn && (phase == Phase.Connecting || phase == Phase.Connected)) wifiWasOff = true
+            if (wifiOn && wifiWasOff && phase == Phase.Connected) {
+                wifiWasOff = false
+                delay(1500)
+                controller.refreshLink()
+            }
             val connected = phase == Phase.Connected
             if (ready && files != null && (!controller.busy || connected)) {
                 shared = null
@@ -173,7 +202,7 @@ class PanelActivity : ComponentActivity() {
                 shareTarget = null
             }
             val now = controller.state.value
-            if (openedByTap && now.phase == Phase.Idle && now.pairing == null && AirLinkApp.panelVisible) close()
+            if (openedByTap && now.phase == Phase.Idle && now.pairing == null && !now.refreshing && AirLinkApp.panelVisible) close()
             if (controller.busy && controller.state.value.phase != Phase.Connected) {
                 extend()
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

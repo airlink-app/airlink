@@ -30,6 +30,11 @@ sealed interface Msg {
     data class Resume(val index: Int, val offset: Long) : Msg
     class Turbo(val network: String, val passphrase: String, val port: Int, val token: ByteArray) : Msg
     data object TurboFailed : Msg
+    /** Reconnect so the link can use Wi-Fi that has just come on. */
+    data object Refresh : Msg
+    data class SetTurbo(val on: Boolean) : Msg
+    /** The sender is starting something new: drop what was kept for resuming. */
+    data object Discard : Msg
     /** A message type added by a newer version. Ignored so versions stay compatible. */
     data object Unknown : Msg
 }
@@ -76,6 +81,9 @@ object Protocol {
                     o.writeInt(msg.port); o.writeBlock(msg.token)
                 }
                 Msg.TurboFailed -> o.writeByte(15)
+                Msg.Refresh -> o.writeByte(16)
+                is Msg.SetTurbo -> { o.writeByte(17); o.writeBoolean(msg.on) }
+                Msg.Discard -> o.writeByte(18)
                 Msg.Unknown -> o.writeByte(127)
                 is Msg.Hash -> { o.writeByte(11); o.writeInt(msg.index); o.writeUTF(msg.sha256) }
             }
@@ -108,6 +116,9 @@ object Protocol {
                 require(it.passphrase.length in 8..63 && it.port in 1..65535 && it.token.size == TurboStream.TOKEN_SIZE)
             }
             15 -> Msg.TurboFailed
+            16 -> Msg.Refresh
+            17 -> Msg.SetTurbo(i.readBoolean())
+            18 -> Msg.Discard
             else -> Msg.Unknown
         }
         require(msg == Msg.Unknown || i.read() == -1)

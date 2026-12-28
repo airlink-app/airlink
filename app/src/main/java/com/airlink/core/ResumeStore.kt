@@ -13,7 +13,13 @@ class ResumeStore(private val dir: File) {
     class Done(val sha256: String, val location: String)
 
     fun key(senderId: String, index: Int, name: String, size: Long): String =
-        copyAndHash("$senderId\n$index\n$size\n$name".byteInputStream()).sha256
+        prefix(senderId) + copyAndHash("$senderId\n$index\n$size\n$name".byteInputStream()).sha256
+
+    private fun prefix(senderId: String) = copyAndHash(senderId.byteInputStream()).sha256.take(16) + "-"
+
+    fun forgetSender(senderId: String) {
+        dir.listFiles()?.filter { it.name.startsWith(prefix(senderId)) }?.forEach { it.delete() }
+    }
 
     fun partial(key: String) = File(dir.apply { mkdirs() }, "$key.part")
 

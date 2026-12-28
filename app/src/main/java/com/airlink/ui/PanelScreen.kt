@@ -69,13 +69,17 @@ fun PanelScreen(
     needsWifi: Boolean,
     onHide: () -> Unit,
     onResume: () -> Unit,
+    onResumePending: () -> Unit,
+    onTurbo: () -> Unit,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val me by controller.people.profile.collectAsStateWithLifecycle()
     val paired by controller.people.paired.collectAsStateWithLifecycle()
     val visibility by controller.visibility.collectAsStateWithLifecycle()
 
-    val screen = when (state.phase) {
+    val screen = if (state.refreshing && state.pairing == null && state.phase != Phase.Done) {
+        Screen.Connected
+    } else when (state.phase) {
         Phase.Idle -> when {
             state.pairing != null -> Screen.Pairing
             !ready -> Screen.Setup
@@ -181,7 +185,7 @@ fun PanelScreen(
                             Screen.Choose -> Choose(me, time, visibility, onVisibility, onSend, onReceive, onClose)
                             Screen.Nearby -> Nearby(state, paired, controller)
                             Screen.Pairing -> Unit
-                            Screen.Connected -> Connected(state, controller, onSend)
+                            Screen.Connected -> Connected(state, controller, onSend, onResumePending, onTurbo)
                             Screen.Visible -> Visible(state, me, controller)
                             Screen.Code -> Code(state, controller)
                             Screen.Request -> Request(state, controller, onAccept)
@@ -342,18 +346,39 @@ private fun Nearby(state: UiState, paired: List<Person>, controller: TransferCon
 }
 
 @Composable
-private fun Connected(state: UiState, controller: TransferController, onSend: () -> Unit) {
+private fun Connected(
+    state: UiState, controller: TransferController, onSend: () -> Unit,
+    onResumePending: () -> Unit, onTurbo: () -> Unit,
+) {
+    val pending by controller.pending.collectAsStateWithLifecycle()
+    val turbo by controller.turboChoice.collectAsStateWithLifecycle()
     val pop = remember { Animatable(0.3f) }
     LaunchedEffect(Unit) { pop.animateTo(1f, spring(0.42f, 220f)) }
     Box(Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value }) {
         Avatar(state.peerName, state.peerAvatar, 120.dp)
     }
-    Label("Connected", 15.sp, color = Green)
+    Label(if (state.refreshing) "Refreshing link…" else "Connected", 15.sp, color = Green)
     Label(state.peerName, 26.sp, FontWeight.Bold, align = TextAlign.Center)
-    if (state.link.isNotEmpty() && !state.link.startsWith("Fast")) {
-        Sub("Slower link. If Wi-Fi was just turned on, tap Done and link again.", align = TextAlign.Center)
+    if (state.refreshing) return
+    val unfinished = pending?.takeIf { it.peerId == state.peerId }
+    if (unfinished != null) {
+        Card {
+            Label("Unfinished transfer", 16.sp, FontWeight.SemiBold)
+            Sub("${unfinished.files.size} file(s) · ${fileSize(unfinished.bytes)}")
+            Primary("Resume", onClick = onResumePending)
+            Secondary("Start new", onClick = controller::startNew)
+        }
+    } else {
+        Appear(0) { Primary("Send files", onClick = onSend) }
     }
-    Appear(0) { Primary("Send files", onClick = onSend) }
+    if (state.peerVersion >= controller.version) {
+        Appear(1) {
+            Pill(
+                if (turbo) "Turbo mode" else "Turn on Turbo mode?",
+                if (turbo) "On" else "Experimental", if (turbo) Blue else null, onTurbo,
+            )
+        }
+    }
     Appear(1) { Secondary("Done", onClick = controller::cancel) }
 }
 
