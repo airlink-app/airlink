@@ -1,6 +1,8 @@
 package com.airlink.transfer
 
+import android.app.KeyguardManager
 import android.content.Context
+import android.os.PowerManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -94,6 +96,10 @@ class TransferController(private val context: Context) {
     private var armed = false
     private var fromStandby = false
     var onIncoming: () -> Unit = {}
+    /** A phone was held close while the pop-up was closed. */
+    var onTapDetected: () -> Unit = {}
+    private var openRequestedAt = 0L
+    private var scanStartedAt = 0L
 
     /** In paired-only mode the name is withheld and other phones hide us unless they saved us. */
     private fun advertisedName(): String {
@@ -162,17 +168,26 @@ class TransferController(private val context: Context) {
                 if (ble.bluetoothOn) {
                     tapMode(open && phase == Phase.Idle)
                     ble.advertise(armed || phase == Phase.Advertising, identity.id.take(8))
-                    val looking = open && (phase == Phase.Discovering || phase == Phase.Idle)
+                    // With Discovery on, keep listening from any screen while the phone is in use.
+                    val background = !open && phase == Phase.Idle &&
+                        _visibility.value != Visibility.Off && inUse()
+                    var looking = background || (open && (phase == Phase.Discovering || phase == Phase.Idle))
+                    val now = SystemClock.elapsedRealtime()
+                    // Android slows down very long scans, so start a fresh one now and then.
+                    if (looking && now - scanStartedAt > 10 * 60_000L) {
+                        ble.scan(false)
+                        scanStartedAt = now
+                    }
                     ble.scan(looking)
                     val close = if (looking) ble.closest() else null
                     _nearest.value = close
-                    if (open && phase == Phase.Idle) watchForTap(close)
+                    if (phase == Phase.Idle && (open || background)) watchForTap(close, open)
                 } else {
                     ble.reset()
                     searching = false
                     _nearest.value = null
                 }
-                delay(if (open) 150 else 1000)
+                delay(if (open || _visibility.value != Visibility.Off) 200 else 1000)
             }
         }
     }
@@ -201,32 +216,62 @@ class TransferController(private val context: Context) {
         }
     }
 
+    private fun inUse() =
+        context.getSystemService(PowerManager::class.java).isInteractive &&
+            !context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
+
+    private fun clearPairing() {
+        openRequestedAt = 0
+        if (_state.value.pairing != null) set { copy(pairing = null, pairingStartedAt = 0) }
+    }
+
     /** A countdown the person can abandon just by pulling the phones apart. */
-    private fun watchForTap(close: String?) {
+    private fun watchForTap(close: String?, open: Boolean) {
         val now = SystemClock.elapsedRealtime()
         skipTag?.let {
             if (close == it) skipSeenAt = now
             if (now - skipSeenAt > 3000) skipTag = null
         }
-        val target = _state.value.peers.firstOrNull { it.tag == close && it.tag != skipTag && it.version >= TAP_VERSION }
+        if (close == null || close == skipTag) return clearPairing()
+        val saved = people.paired.value.firstOrNull { it.id.startsWith(close) }
+        if (!open && _visibility.value == Visibility.Paired && saved == null) return clearPairing()
+        val found = _state.value.peers.firstOrNull { it.tag == close }
+        if (found != null && found.version < TAP_VERSION) return clearPairing()
+
         val current = _state.value.pairing
-        if (target == null) {
-            if (current != null) set { copy(pairing = null, pairingStartedAt = 0) }
-            return
-        }
-        if (current?.tag != target.tag) {
+        if (current?.tag != close) {
+            // Start the moment the other phone is felt; its full details can arrive during the countdown.
+            val shown = found ?: Peer("", saved?.name ?: "Nearby phone", close, TAP_VERSION)
             haptics.detected()
-            set { copy(pairing = target, pairingStartedAt = now) }
+            openRequestedAt = 0
+            set { copy(pairing = shown, pairingStartedAt = now) }
             return
         }
+        if (!open) {
+            if (openRequestedAt == 0L) {
+                openRequestedAt = now
+                onTapDetected()
+            } else if (now - openRequestedAt > 4000) {
+                // The phone didn't let the pop-up appear; the notification remains.
+                skip(close)
+                clearPairing()
+            }
+            return
+        }
+        if (found != null && current.id != found.id) set { copy(pairing = found) }
         val held = now - _state.value.pairingStartedAt
-        if (held < TAP_MS && now - lastTick > 700) {
+        if (held < TAP_MS && now - lastTick > 600) {
             lastTick = now
             haptics.tick()
         }
-        // One side dials first. The other follows if nothing happens, in case the first is in the background.
-        val wait = if (identity.id.take(8) < target.tag) TAP_MS else TAP_MS + 2500
-        if (held >= wait) tapConnect(target)
+        // One side dials first. The other follows if nothing happens.
+        val wait = if (identity.id.take(8) < close) TAP_MS else TAP_MS + 2500
+        if (found != null && held >= wait) {
+            tapConnect(found)
+        } else if (held > TAP_MS + 9000) {
+            skip(close)
+            clearPairing()
+        }
     }
 
     private fun tapConnect(peer: Peer) {

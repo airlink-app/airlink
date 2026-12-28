@@ -11,7 +11,38 @@ import com.airlink.transfer.TransferController
 import com.airlink.ui.PanelActivity
 
 class AirLinkApp : Application() {
-    val controller by lazy { TransferController(this).also { it.onIncoming = ::showRequest } }
+    val controller by lazy {
+        TransferController(this).also {
+            it.onIncoming = ::showRequest
+            it.onTapDetected = ::showTap
+        }
+    }
+
+    /** Opens the linking animation over whatever is on screen. */
+    private fun showTap() {
+        val panel = Intent(this, PanelActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .setAction(PanelActivity.TAP)
+        if (Settings.canDrawOverlays(this)) {
+            runCatching { startActivity(panel) }
+            return
+        }
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(
+            NotificationChannel("requests", "Incoming requests", NotificationManager.IMPORTANCE_HIGH),
+        )
+        manager.notify(
+            3,
+            Notification.Builder(this, "requests")
+                .setSmallIcon(R.drawable.ic_airlink)
+                .setContentTitle("A phone is nearby")
+                .setContentText("Tap to link")
+                .setAutoCancel(true)
+                .setTimeoutAfter(8_000)
+                .setContentIntent(PendingIntent.getActivity(this, 3, panel, PendingIntent.FLAG_IMMUTABLE))
+                .build(),
+        )
+    }
 
     /** Pops the panel over the current screen, or falls back to a notification. */
     private fun showRequest() {

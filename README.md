@@ -85,3 +85,8 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Then either side can send over the same connection. First-time pairs still compare the code.
 - The phone is findable while the pop-up is open, even with Discovery off.
 - Tap pairing needs 0.8.0 on both phones.
+
+## New in 0.9.0
+- With Discovery on (Paired or Everyone), holding phones together links them from any screen, when unlocked.
+  Needs "display over other apps"; without it a notification appears instead. Uses more battery.
+- Full-screen linking animation. It draws over the screen; it can't bend what is underneath.

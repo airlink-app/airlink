@@ -36,6 +36,7 @@ import kotlinx.coroutines.launch
 class PanelActivity : ComponentActivity() {
     companion object {
         const val SEND_APP = "com.airlink.SEND_APP"
+        const val TAP = "com.airlink.TAP"
     }
 
     private val controller get() = (application as AirLinkApp).controller
@@ -47,6 +48,8 @@ class PanelActivity : ComponentActivity() {
     private var deadline = 0L
     private var granted = false
     private var shared: List<Uri>? = null
+    /** Opened by holding phones together: close again if that is abandoned. */
+    private var openedByTap = false
 
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         granted = required().all { checkSelfPermission(it) == 0 }
@@ -96,6 +99,7 @@ class PanelActivity : ComponentActivity() {
             )
         }
         if (savedInstanceState == null) {
+            openedByTap = intent.action == TAP
             readShare(intent)
             if (intent.action == SEND_APP) sendApp()
         }
@@ -141,6 +145,8 @@ class PanelActivity : ComponentActivity() {
                 shared = null
                 controller.select(files)
             }
+            val now = controller.state.value
+            if (openedByTap && now.phase == Phase.Idle && now.pairing == null && AirLinkApp.panelVisible) close()
             if (controller.busy && controller.state.value.phase != Phase.Connected) {
                 extend()
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
