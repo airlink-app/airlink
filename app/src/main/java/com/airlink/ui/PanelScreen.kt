@@ -42,12 +42,12 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.delay
 import com.airlink.transfer.Peer
-import com.airlink.transfer.TAP_DURATION_MS
+import com.airlink.transfer.FxKind
 import com.airlink.transfer.Phase
 import com.airlink.transfer.TransferController
 import com.airlink.transfer.UiState
 
-private enum class Screen { Hidden, Setup, Choose, Pairing, Connected, Nearby, Visible, Code, Request, Working, Done }
+private enum class Screen { Hidden, Launch, Setup, Choose, Pairing, Connected, Nearby, Visible, Code, Request, Working, Done }
 
 /** The clear pop-up shown over whatever is on screen. */
 @Composable
@@ -70,14 +70,15 @@ fun PanelScreen(
     onHide: () -> Unit,
     onResume: () -> Unit,
     onResumePending: () -> Unit,
-    onTurbo: () -> Unit,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val me by controller.people.profile.collectAsStateWithLifecycle()
     val paired by controller.people.paired.collectAsStateWithLifecycle()
     val visibility by controller.visibility.collectAsStateWithLifecycle()
 
-    val screen = if (state.refreshing && state.pairing == null && state.phase != Phase.Done) {
+    val screen = if (state.launching) {
+        Screen.Launch
+    } else if (state.refreshing && state.pairing == null && state.phase != Phase.Done) {
         Screen.Connected
     } else if (state.linking && (state.phase == Phase.Connecting || state.phase == Phase.AwaitingApproval)) {
         when {
@@ -120,14 +121,22 @@ fun PanelScreen(
         val drag = remember { Animatable(0f) }
         val hideAfter = with(LocalDensity.current) { 90.dp.toPx() }
         val scope = rememberCoroutineScope()
-        val burst = remember(screen == Screen.Connected) { Animatable(0f) }
-        LaunchedEffect(screen == Screen.Connected) {
-            if (screen == Screen.Connected) burst.animateTo(1f, tween(1100, easing = FastOutSlowInEasing))
+        // While the light is in flight the card stays out of the way.
+        var landed by remember { mutableStateOf(0L) }
+        val fx = state.fx?.takeIf {
+            it.kind != FxKind.Link && it.id != landed && SystemClock.elapsedRealtime() - it.at < it.kind.millis
         }
-        if (screen == Screen.Connected && burst.value < 1f) TapLight(burst.value, fading = true)
+        LaunchedEffect(fx?.id) {
+            if (fx != null) {
+                delay(fx.kind.millis)
+                landed = fx.id
+            }
+        }
         if (screen == Screen.Pairing) {
             TapPairing(state, paired, controller)
-        } else if (screen != Screen.Hidden) Box(
+        } else if (screen == Screen.Launch) {
+            Launching(state, controller, released = fx?.kind == FxKind.Launch)
+        } else if (screen != Screen.Hidden && fx == null) Box(
             Modifier.fillMaxSize()
                 .clickable(remember { MutableInteractionSource() }, indication = null) { if (idle) onClose() }
                 .safeDrawingPadding().padding(12.dp),
@@ -189,8 +198,8 @@ fun PanelScreen(
                             Screen.Setup -> Setup(bluetoothOn, wifiOn, needsWifi, time, onBluetooth, onWifi, onClose)
                             Screen.Choose -> Choose(me, time, visibility, onVisibility, onSend, onReceive, onClose)
                             Screen.Nearby -> Nearby(state, paired, controller)
-                            Screen.Pairing, Screen.Hidden -> Unit
-                            Screen.Connected -> Connected(state, controller, onSend, onResumePending, onTurbo)
+                            Screen.Pairing, Screen.Hidden, Screen.Launch -> Unit
+                            Screen.Connected -> Connected(state, controller, onSend, onResumePending, onSendUpdate)
                             Screen.Visible -> Visible(state, me, controller)
                             Screen.Code -> Code(state, controller)
                             Screen.Request -> Request(state, controller, onAccept)
@@ -199,6 +208,29 @@ fun PanelScreen(
                         }
                     }
                 }
+            }
+        }
+        if (fx != null) FxLayer(fx.kind, fx.kind.millis)
+    }
+}
+
+/** Full screen while the sling draws back. */
+@Composable
+private fun Launching(state: UiState, controller: TransferController, released: Boolean) {
+    Box(Modifier.fillMaxSize()) {
+        Sling(state.charge, released)
+        if (!released) {
+            Column(
+                Modifier.fillMaxSize().safeDrawingPadding().padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Spacer(Modifier.height(60.dp))
+                Avatar(state.peerName, state.peerAvatar, 96.dp)
+                Spacer(Modifier.height(14.dp))
+                Label("Sending to ${state.peerName}", 24.sp, FontWeight.Bold, align = TextAlign.Center)
+                Sub("${state.selected.size} file(s) · ${fileSize(state.total)}", align = TextAlign.Center)
+                Spacer(Modifier.weight(1f))
+                Secondary("Cancel", onClick = controller::cancel)
             }
         }
     }
@@ -353,38 +385,37 @@ private fun Nearby(state: UiState, paired: List<Person>, controller: TransferCon
 @Composable
 private fun Connected(
     state: UiState, controller: TransferController, onSend: () -> Unit,
-    onResumePending: () -> Unit, onTurbo: () -> Unit,
+    onResumePending: () -> Unit, onSendUpdate: () -> Unit,
 ) {
     val pending by controller.pending.collectAsStateWithLifecycle()
-    val turbo by controller.turboChoice.collectAsStateWithLifecycle()
-    val pop = remember { Animatable(0.3f) }
-    LaunchedEffect(Unit) { pop.animateTo(1f, spring(0.42f, 220f)) }
-    Box(Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value }) {
-        Avatar(state.peerName, state.peerAvatar, 120.dp)
-    }
-    Label(if (state.refreshing) "Refreshing link…" else "Connected", 15.sp, color = Green)
+    Avatar(state.peerName, state.peerAvatar, 104.dp)
+    Label(if (state.refreshing) "Refreshing link…" else "Linked", 15.sp, color = Green)
     Label(state.peerName, 26.sp, FontWeight.Bold, align = TextAlign.Center)
     if (state.refreshing) return
-    val unfinished = pending?.takeIf { it.peerId == state.peerId }
-    if (unfinished != null) {
+    if (state.notice.isNotEmpty()) Sub(state.notice, align = TextAlign.Center)
+    val unfinished = pending?.takeIf { it.peerId == state.peerId && state.selected.isEmpty() }
+    if (state.selected.isNotEmpty()) {
         Card {
-            Label("Unfinished transfer", 16.sp, FontWeight.SemiBold)
-            Sub("${unfinished.files.size} file(s) · ${fileSize(unfinished.bytes)}")
-            Primary("Resume", onClick = onResumePending)
-            Secondary("Start new", onClick = controller::startNew)
+            Label("${state.selected.size} file(s) · ${fileSize(state.total)}", 16.sp, FontWeight.SemiBold)
+            state.selected.take(3).forEach { Sub(it.name) }
+            if (state.selected.size > 3) Sub("and ${state.selected.size - 3} more")
         }
+        Primary("Send", onClick = controller::sendDraft)
+        Secondary("Cancel", onClick = controller::clearDraft)
     } else {
-        Appear(0) { Primary("Send files", onClick = onSend) }
-    }
-    if (state.peerVersion >= controller.version) {
-        Appear(1) {
-            Pill(
-                if (turbo) "Turbo mode" else "Turn on Turbo mode?",
-                if (turbo) "On" else "Experimental", if (turbo) Blue else null, onTurbo,
-            )
+        if (unfinished != null) {
+            Card {
+                Label("Unfinished transfer", 16.sp, FontWeight.SemiBold)
+                Sub("${unfinished.files.size} file(s) · ${fileSize(unfinished.bytes)}")
+                Primary("Resume", onClick = onResumePending)
+                Secondary("Start new", onClick = controller::startNew)
+            }
+        } else {
+            Appear(0) { Primary("Select files", onClick = onSend) }
         }
+        if (state.peerVersion < controller.version) Secondary("Send them the update", onClick = onSendUpdate)
+        Appear(1) { Secondary("Unlink", onClick = controller::cancel) }
     }
-    Appear(1) { Secondary("Done", onClick = controller::cancel) }
 }
 
 /** Two phones drifting together with a glow where they meet. */

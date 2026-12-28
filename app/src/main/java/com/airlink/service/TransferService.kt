@@ -35,12 +35,14 @@ class TransferService : Service() {
 
     private fun updateBar(state: UiState) {
         val moving = state.phase in listOf(Phase.Preparing, Phase.AwaitingApproval, Phase.Transferring, Phase.Verifying)
-        val finished = state.phase == Phase.Done && bar.shown
+        val linkedResult = state.phase == Phase.Connected && state.notice.isNotEmpty()
+        val finished = (state.phase == Phase.Done || linkedResult) && bar.shown
         if (state.linking) return bar.hide()
         if (AirLinkApp.panelVisible || !(moving || finished)) return bar.hide()
         val percent = if (state.total > 0) (state.bytes * 100 / state.total).toInt() else 0
         if (finished) {
-            bar.show(if (state.success) "Transfer complete ✓" else state.message, if (state.success) 100 else percent)
+            val text = if (linkedResult) state.notice else if (state.success) "Transfer complete ✓" else state.message
+            bar.show(text, if (state.success) 100 else percent)
         } else {
             val speed = state.speed?.let { " · ${Formatter.formatFileSize(this, it.current.toLong())}/s" } ?: ""
             bar.show("${if (state.sending) "Sending" else "Receiving"} $percent%$speed  ⌃", percent)

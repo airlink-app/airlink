@@ -5,8 +5,8 @@ package com.airlink.core
  * so this highlights a choice for the person to confirm and never connects by itself.
  */
 class Closeness(
-    private val enter: Double = -48.0,
-    private val leave: Double = -56.0,
+    private val enter: Double = -52.0,
+    private val leave: Double = -60.0,
     private val margin: Double = 8.0,
     private val expiryMs: Long = 2500,
 ) {

@@ -2,6 +2,7 @@ package com.airlink.transfer
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.text.format.Formatter
 import android.os.PowerManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -10,6 +11,7 @@ import android.util.Log
 import com.airlink.AirLinkApp
 import com.airlink.proximity.BleProximity
 import com.airlink.proximity.Haptics
+import com.airlink.proximity.Sounds
 import com.airlink.core.Msg
 import com.airlink.core.Protocol
 import com.airlink.core.ResumeStore
@@ -51,7 +53,10 @@ import kotlinx.coroutines.sync.withLock
 
 enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Connected, Offered, Transferring, Verifying, Done }
 
-const val TAP_DURATION_MS = 3000L
+/** The one-off animations. Both phones start each one from the same message. */
+enum class FxKind(val millis: Long) { Link(900), Launch(520), Arrive(750), Accept(750), Decline(650) }
+
+class Fx(val kind: FxKind, val id: Long, val at: Long)
 
 data class Peer(val id: String, val name: String, val tag: String, val version: Int)
 
@@ -92,6 +97,12 @@ data class UiState(
     val refreshing: Boolean = false,
     /** Linked underneath; waiting for both screens before the countdown. */
     val syncing: Boolean = false,
+    val fx: Fx? = null,
+    /** The sling is drawing back; [charge] runs from 0 to 1 as files are made ready. */
+    val launching: Boolean = false,
+    val charge: Float = 0f,
+    /** What just happened, shown on the linked screen. */
+    val notice: String = "",
 )
 
 /**
@@ -103,8 +114,9 @@ data class UiState(
 class TransferController(private val context: Context) {
     private companion object {
         /** First version that understands tap pairing. */
-        const val TAP_VERSION = 17
-        const val TAP_MS = TAP_DURATION_MS
+        const val TAP_VERSION = 18
+        /** The sling is shown at least this long, so it can be seen. */
+        const val CHARGE_MS = 900L
         /** First version that can continue an interrupted transfer. */
         const val RESUME_VERSION = 13
         /** First version with Turbo. */
@@ -193,6 +205,11 @@ class TransferController(private val context: Context) {
     private var skipTag: String? = null
     private var skipSeenAt = 0L
     private var aborting = false
+    private var preparingLink = false
+    private var burstStarted = false
+    private var animated = false
+    private var fxId = 0L
+    private val sounds = Sounds(context)
     private var offering: Job? = null
     private var approachTag: String? = null
     private var approachAt = 0L
@@ -216,7 +233,8 @@ class TransferController(private val context: Context) {
     private val turboArrived = mutableSetOf<Int>()
     private val turboBytes = AtomicLong()
 
-    private val turboOn get() = people.turbo && !turboBlocked
+    /** Turbo is switched off while linking and sending are being made dependable. */
+    private val turboOn get() = false
 
     /** Turbo needs the Wi-Fi radio to itself, so Nearby must leave it alone. */
     private val connectionType
@@ -279,7 +297,7 @@ class TransferController(private val context: Context) {
         val readable = saved.files.all { file ->
             runCatching { context.contentResolver.openFileDescriptor(file.uri, "r")!!.close() }.isSuccess
         }
-        if (readable) select(saved.files.map { it.uri })
+        if (readable) select(saved.files.map { it.uri }, sendNow = true)
         return readable
     }
 
@@ -309,7 +327,7 @@ class TransferController(private val context: Context) {
                 if (ble.bluetoothOn) {
                     // Start searching as soon as a phone is around, so it's already known by the time they touch.
                     val prewarm = !open && (phase == Phase.Idle || phase == Phase.Done) && _visibility.value != Visibility.Off &&
-                        inUse() && (ble.anyNearby() || approachTag != null)
+                        inUse()
                     val now = SystemClock.elapsedRealtime()
                     // A finished or dropped session must not stop the phones being touched again.
                     val free = phase == Phase.Idle || (phase == Phase.Done && now - finishedAt > 1500)
@@ -429,14 +447,12 @@ class TransferController(private val context: Context) {
         }
     }
 
-    /** While connecting out of sight: give up if the phones part, start over if it stalls. */
+    /** While connecting out of sight: start over if it stalls. */
     private fun watchSilentLink() {
         val current = _state.value
         if (aborting || !current.linking || current.refreshing || current.pairing != null) return
-        if (phase != Phase.Connecting && phase != Phase.AwaitingApproval) return
-        if (ble.movedAway(linkTag)) {
-            abortLink(tell = true, again = true)
-        } else if (SystemClock.elapsedRealtime() - linkStartedAt > LINK_TIMEOUT_MS) {
+        if (phase != Phase.Connecting) return
+        if (SystemClock.elapsedRealtime() - linkStartedAt > LINK_TIMEOUT_MS) {
             linkFailed()
         }
     }
@@ -464,17 +480,16 @@ class TransferController(private val context: Context) {
         }
     }
 
-    /** Both phones are linked underneath. Wait until both screens are up, then count down together. */
-    private fun prepareCountdown() {
+    /** Identities are exchanged. Get both screens up, then play the link animation together. */
+    private fun prepareLink() {
+        if (preparingLink) return
+        preparingLink = true
         linkStartedAt = SystemClock.elapsedRealtime()
-        set { copy(phase = Phase.AwaitingApproval, syncing = true) }
+        set { copy(syncing = true) }
         if (!AirLinkApp.panelVisible) onTapDetected()
         scope.launch {
-            val shown = withTimeoutOrNull(8000) {
-                while (!AirLinkApp.panelVisible) delay(50)
-                true
-            }
-            if (shown == null) return@launch abortLink(tell = true, again = false)
+            // A phone that can't show the pop-up still links; it just misses the animation.
+            withTimeoutOrNull(3000) { while (!AirLinkApp.panelVisible) delay(30) }
             sentReady = true
             send(Msg.Ready)
             startIfBothReady()
@@ -485,44 +500,40 @@ class TransferController(private val context: Context) {
     private fun leads() = identity.id < (peer?.id ?: "")
 
     private fun startIfBothReady() {
-        if (aborting || !leads() || !sentReady || !peerReady || _state.value.pairing != null) return
+        if (aborting || burstStarted || !leads() || !sentReady || !peerReady) return
         send(Msg.Go)
         scope.launch {
-            delay(80) // roughly the time the signal takes to arrive
-            countdown()
+            delay(60) // roughly the time the signal takes to arrive
+            burst()
         }
     }
 
-    private fun countdown() {
+    private fun burst() {
         val other = peer ?: return
-        if (aborting || _state.value.pairing != null) return
-        val tag = other.id.take(8)
-        val startedAt = SystemClock.elapsedRealtime()
-        haptics.detected()
+        if (aborting || burstStarted) return
+        burstStarted = true
         set {
             copy(
-                syncing = false, pairingStartedAt = startedAt,
-                pairing = Peer(endpoint.orEmpty(), other.name, tag, peerVersion),
+                syncing = false, pairingStartedAt = SystemClock.elapsedRealtime(),
+                pairing = Peer(endpoint.orEmpty(), other.name, other.id.take(8), peerVersion),
             )
         }
+        play(FxKind.Link)
         scope.launch {
-            var lastTick = startedAt
-            while (phase == Phase.AwaitingApproval) {
-                delay(100)
-                val now = SystemClock.elapsedRealtime()
-                if (ble.movedAway(tag)) return@launch abortLink(tell = true, again = true)
-                if (now - lastTick > 600 && now - startedAt < TAP_MS) {
-                    lastTick = now
-                    haptics.tick()
-                }
-                // The leader confirms for both; the other waits for that word.
-                if (leads() && now - startedAt >= TAP_MS) {
-                    send(Msg.Tap)
-                    return@launch connectedByTap()
-                }
-                if (now - startedAt > TAP_MS + 3000) return@launch linkFailed()
-            }
+            delay(FxKind.Link.millis)
+            animated = true
+            set { copy(pairing = null) }
+            evaluateTrust() // a new pairing now shows the code
         }
+    }
+
+    private fun play(kind: FxKind) {
+        when (kind) {
+            FxKind.Launch -> { haptics.detected(); sounds.launch() }
+            FxKind.Decline -> haptics.detected()
+            else -> { haptics.connected(); sounds.land() }
+        }
+        set { copy(fx = Fx(kind, ++fxId, SystemClock.elapsedRealtime())) }
     }
 
     private fun skip(tag: String) {
@@ -541,7 +552,7 @@ class TransferController(private val context: Context) {
             (phase == Phase.Connecting || phase == Phase.AwaitingApproval)
 
     private fun connectedByTap() {
-        haptics.connected()
+        if (!burstStarted) haptics.connected()
         connectedAt = SystemClock.elapsedRealtime()
         refreshTag = null
         // Linking is over: later screens must never fall back to the linking animation.
@@ -555,9 +566,9 @@ class TransferController(private val context: Context) {
 
     // ---- entry points from the UI ----
 
-    fun select(uris: List<Uri>) {
+    fun select(uris: List<Uri>, sendNow: Boolean = false) {
         if (silent) reset()
-        if (phase == Phase.Connected) return sendOverConnection(uris)
+        if (phase == Phase.Connected) return draft(uris, sendNow)
         if (busy) return set { copy(message = "Finish or cancel the current transfer first.") }
         reset()
         if (uris.isEmpty()) return set { copy(phase = Phase.Done, message = "No readable files were shared.") }
@@ -572,16 +583,27 @@ class TransferController(private val context: Context) {
         }
     }
 
-    /** Already connected by tap: offer the files without reconnecting. */
-    private fun sendOverConnection(uris: List<Uri>) {
-        if (uris.isEmpty() || uris.size > Protocol.MAX_FILES) return
-        set { copy(phase = Phase.Preparing, sending = true) }
-        offering = scope.launch {
+    /** Linked: show what was picked and wait for Send. */
+    private fun draft(uris: List<Uri>, sendNow: Boolean) {
+        if (uris.isEmpty()) return
+        if (uris.size > Protocol.MAX_FILES) {
+            return set { copy(notice = "Choose ${Protocol.MAX_FILES} files or fewer.") }
+        }
+        scope.launch {
             val files = uris.distinct().map { store.describe(it) }
-            set { copy(selected = files, total = files.sumOf { it.size ?: 0 }) }
-            offerFiles()
+            if (phase != Phase.Connected) return@launch
+            set { copy(selected = files, total = files.sumOf { it.size ?: 0 }, notice = "") }
+            if (sendNow) sendDraft()
         }
     }
+
+    fun sendDraft() {
+        if (phase != Phase.Connected || _state.value.selected.isEmpty()) return
+        set { copy(sending = true) }
+        offerFiles()
+    }
+
+    fun clearDraft() = set { copy(selected = emptyList(), total = 0) }
 
     fun prefer(deviceId: String) {
         preferred = deviceId
@@ -671,6 +693,7 @@ class TransferController(private val context: Context) {
         val other = peer ?: return
         val knowsMe = peerKnowsMe ?: return
         if (iConfirmed || phase != Phase.Connecting) return
+        if (_state.value.linking && !_state.value.refreshing && !animated) return prepareLink()
         if (knowsMe && people.isPaired(other.id)) {
             confirmLocally()
         } else {
@@ -687,8 +710,7 @@ class TransferController(private val context: Context) {
         proceeded = true
         people.save(other)
         when {
-            _state.value.refreshing && tapping -> { send(Msg.Tap); connectedByTap() }
-            _state.value.linking -> prepareCountdown()
+            _state.value.linking || _state.value.refreshing -> connectedByTap()
             _state.value.sending -> offerFiles()
             else -> set { copy(phase = Phase.AwaitingApproval) }
         }
@@ -702,7 +724,7 @@ class TransferController(private val context: Context) {
         val already = offsets.values.sum()
         if (!store.hasSpaceFor(request.totalBytes - already + largest)) {
             send(Msg.Reject)
-            return finish("Not enough free storage for these files.")
+            return backToLinked("Not enough free storage for these files.")
         }
         accepted = true
         startTransfer()
@@ -720,6 +742,7 @@ class TransferController(private val context: Context) {
                 turboReceive(info)
             }
             send(Msg.Accept)
+            play(FxKind.Accept)
         }
     }
 
@@ -856,8 +879,10 @@ class TransferController(private val context: Context) {
     }
 
     fun rejectOffer() {
+        if (phase != Phase.Offered) return
         send(Msg.Reject)
-        finish("You declined the files.")
+        backToLinked("You declined the files.")
+        play(FxKind.Decline)
     }
 
     fun cancel() {
@@ -869,6 +894,16 @@ class TransferController(private val context: Context) {
                 reset()
                 skipSeenAt = SystemClock.elapsedRealtime() + 3000
             }
+            return
+        }
+        if (phase == Phase.Offered) return rejectOffer()
+        // Before the other person has said yes, cancelling keeps the link.
+        if (proceeded && _state.value.sending && !starting &&
+            (phase == Phase.Preparing || phase == Phase.AwaitingApproval)
+        ) {
+            if (phase == Phase.AwaitingApproval) send(Msg.Cancel)
+            backToLinked("Send cancelled.")
+            play(FxKind.Decline)
             return
         }
         if (endpoint != null && busy) {
@@ -919,20 +954,14 @@ class TransferController(private val context: Context) {
         scope.launch(Dispatchers.Main) { arm() }
     }
 
-    private fun release() {
+    /** Forgets one transfer; the connection stays. */
+    private fun clearTransfer() {
         descriptors.values.forEach { runCatching { it.close() } }
         descriptors.clear()
         outgoing.clear()
         inFlight.clear()
         nextIndex = 0
-        fromStandby = false
-        tapping = false
-        peerReady = false
-        sentReady = false
-        aborting = false
-        preferred = null
         offering = null
-        refreshTag = null
         // Closing unblocks the readers; what they already wrote stays for next time.
         reading.values.forEach { runCatching { it.close() } }
         reading.clear()
@@ -952,15 +981,50 @@ class TransferController(private val context: Context) {
         doneBytes = 0
         meter = null
         store.clearStaging()
+        hashes.clear()
+        starting = false
+    }
+
+    private fun release() {
+        clearTransfer()
+        fromStandby = false
+        tapping = false
+        peerReady = false
+        sentReady = false
+        aborting = false
+        preparingLink = false
+        burstStarted = false
+        animated = false
+        preferred = null
+        refreshTag = null
         token = ByteArray(0)
         peer = null
         peerKnowsMe = null
         iConfirmed = false
         peerConfirmed = false
         proceeded = false
-        hashes.clear()
         quality.value = 0
-        starting = false
+    }
+
+    /** After a send, a decline or a cancel, both phones stay linked. */
+    private fun backToLinked(notice: String) {
+        val last = _state.value
+        scope.cancel()
+        scope = newScope()
+        clearTransfer()
+        connectedAt = 0
+        _state.value = UiState(
+            phase = Phase.Connected, peerName = last.peerName, peerAvatar = last.peerAvatar,
+            peerId = last.peerId, peerVersion = last.peerVersion, link = last.link, notice = notice,
+        )
+    }
+
+    private fun summary(what: String): String {
+        val last = _state.value
+        val seconds = (SystemClock.elapsedRealtime() - last.startedAt) / 1000
+        val speed = last.speed?.average?.takeIf { it > 0 }
+            ?.let { " · ${Formatter.formatFileSize(context, it.toLong())}/s" }.orEmpty()
+        return "$what · %d:%02d".format(seconds / 60, seconds % 60) + speed
     }
 
     /** Ends the session but keeps the result on screen. Disconnect is delayed so the last message is delivered. */
@@ -1116,12 +1180,14 @@ class TransferController(private val context: Context) {
     }
 
     private fun offerFiles() {
-        set { copy(phase = Phase.Preparing) }
+        set { copy(phase = Phase.Preparing, launching = true, charge = 0f, notice = "") }
         offering = scope.launch {
+            val begun = SystemClock.elapsedRealtime()
             try {
-                prepared = _state.value.selected.map {
+                val files = _state.value.selected
+                prepared = files.mapIndexed { i, it ->
                     set { copy(currentFile = it.name) }
-                    store.prepare(it)
+                    store.prepare(it).also { set { copy(charge = (i + 1f) / files.size) } }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -1130,7 +1196,11 @@ class TransferController(private val context: Context) {
                 return@launch fail("A file couldn't be read. Share it again.", e)
             }
             val total = prepared.sumOf { it.size }
-            set { copy(phase = Phase.AwaitingApproval, total = total, fileCount = prepared.size) }
+            delay((CHARGE_MS - (SystemClock.elapsedRealtime() - begun)).coerceAtLeast(0))
+            play(FxKind.Launch)
+            // The other phone is told only once the light has left this one.
+            delay(FxKind.Launch.millis)
+            set { copy(phase = Phase.AwaitingApproval, launching = false, total = total, fileCount = prepared.size) }
             // Sending something different to the same phone is a new session.
             val old = pending.value
             if (old != null && old.peerId == peer?.id && !old.matches(prepared.map { it.source.name to it.size })) {
@@ -1250,6 +1320,11 @@ class TransferController(private val context: Context) {
         val sending = _state.value.sending
         when {
             msg is Msg.Unknown -> Unit
+            msg is Msg.Cancel && proceeded && !accepted && !starting &&
+                (phase == Phase.Offered || phase == Phase.AwaitingApproval) -> {
+                backToLinked("${_state.value.peerName} cancelled.")
+                play(FxKind.Decline)
+            }
             msg is Msg.Cancel -> finish("The other device cancelled.")
             msg is Msg.Hello && peer == null -> {
                 if (!verifySignature(msg.publicKey, handshakeData(token, !sending), msg.signature)) {
@@ -1269,13 +1344,11 @@ class TransferController(private val context: Context) {
             }
             msg is Msg.Trust -> { peerKnowsMe = msg.known; evaluateTrust() }
             msg is Msg.Confirm -> { peerConfirmed = true; proceedIfReady() }
-            msg is Msg.Tap && !aborting && proceeded && phase == Phase.AwaitingApproval &&
-                (!sending || _state.value.linking) -> connectedByTap()
             msg is Msg.Ready && _state.value.linking -> {
                 peerReady = true
                 startIfBothReady()
             }
-            msg is Msg.Go && proceeded && _state.value.linking && !leads() -> countdown()
+            msg is Msg.Go && _state.value.linking && !leads() -> burst()
             // Also honoured just after finishing, in case the two crossed.
             msg is Msg.Abort && (_state.value.linking ||
                 (phase == Phase.Connected && SystemClock.elapsedRealtime() - connectedAt < 1500)) ->
@@ -1291,7 +1364,7 @@ class TransferController(private val context: Context) {
                 offering?.cancel()
                 prepared = emptyList()
                 offer = msg
-                set { copy(phase = Phase.AwaitingApproval, sending = false, selected = emptyList()) }
+                set { copy(phase = Phase.AwaitingApproval, launching = false, sending = false, selected = emptyList()) }
             }
             !sending && msg is Msg.Item && phase == Phase.AwaitingApproval -> addItem(msg)
             !sending && msg is Msg.Sending && accepted && msg.index in items -> {
@@ -1302,6 +1375,7 @@ class TransferController(private val context: Context) {
             sending && msg is Msg.Accept && phase == Phase.AwaitingApproval && prepared.isNotEmpty() && !starting -> {
                 starting = true
                 rememberSend()
+                play(FxKind.Accept)
                 scope.launch {
                     // Give the Wi-Fi upgrade a moment so the first file doesn't crawl over Bluetooth.
                     if (turboInfo == null) {
@@ -1335,13 +1409,17 @@ class TransferController(private val context: Context) {
                 incomingIndex.filterValues { it == msg.index }.keys.toList().forEach(::verify)
                 publishTurbo(msg.index)
             }
-            sending && msg is Msg.Reject -> finish("The receiver declined, or doesn't have enough space.")
+            sending && msg is Msg.Reject && phase == Phase.AwaitingApproval -> {
+                backToLinked("${_state.value.peerName} declined, or doesn't have enough space.")
+                play(FxKind.Decline)
+            }
             sending && msg is Msg.Result && starting && msg.index in prepared.indices -> {
                 if (!msg.ok) return fail("Verification failed on the receiver. That file was not saved.")
                 set { copy(verified = verified + 1) }
                 if (_state.value.verified == prepared.size) {
                     pendingStore.clear()
-                    finish("Sent ${prepared.size} file(s)", success = true)
+                    haptics.connected()
+                    backToLinked(summary("Sent ${prepared.size} file(s)"))
                 }
             }
         }
@@ -1358,8 +1436,11 @@ class TransferController(private val context: Context) {
             copy(
                 phase = Phase.Offered, incoming = items.toSortedMap().values.toList(),
                 total = request.totalBytes, fileCount = request.count, resumed = offsets.values.sum(),
+                selected = emptyList(), notice = "",
             )
         }
+        play(FxKind.Arrive)
+        if (!AirLinkApp.panelVisible) onIncoming()
     }
 
     private fun confirmSaved(index: Int, sha256: String) {
@@ -1376,7 +1457,8 @@ class TransferController(private val context: Context) {
         set { copy(verified = verified + 1) }
         if (_state.value.verified < items.size) return
         items.keys.forEach { resumeStore.forget(resumeKey(it)) }
-        finish("Saved ${items.size} file(s) to Downloads/AirLink", success = true)
+        haptics.connected()
+        backToLinked(summary("Saved ${items.size} file(s) to Downloads/AirLink"))
     }
 
     /** Writes an incoming stream into its partial file, once both the stream and its index are known. */

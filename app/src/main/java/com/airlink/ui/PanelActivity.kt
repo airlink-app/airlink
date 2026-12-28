@@ -127,13 +127,6 @@ class PanelActivity : ComponentActivity() {
                         }
                     }
                 },
-                onTurbo = {
-                    extend()
-                    withWifi {
-                        if (locationOn()) controller.toggleTurbo()
-                        else startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
-                    }
-                },
             )
         }
         if (savedInstanceState == null) {

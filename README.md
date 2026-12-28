@@ -133,3 +133,9 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - A clearly weak signal or "Not now" stops it on both. Failed attempts retry without an error screen.
 - Removed the time limit on connecting. Tap linking needs 0.16.0 on both phones.
 - Not yet verified on devices.
+
+## 0.17.0: catapult linking and sending
+- Instant link animation on both phones (same signal), haptics and sound; code comes after it.
+- Phones stay linked after sending, declining or cancelling before acceptance.
+- Select files, tap Send: sling animation, light arrives on the receiver, accept or decline.
+- Turbo switched off. No distance check after linking starts. Not yet verified on devices.
