@@ -46,6 +46,7 @@ class ProtocolTest {
         assertEquals(Advert("abcd1234", 4, "Ana"), parseAdvert("abcd1234|Ana"))
         assertEquals(Advert("abcd1234", 7, "Ana"), parseAdvert("abcd1234~7|Ana"))
         assertEquals(Advert("abcd1234", 6, "AirLink", true), parseAdvert("abcd1234~6~p|AirLink"))
+        assertEquals(Advert("abcd1234", 10, "Ana", tap = true), parseAdvert("abcd1234~10~t|Ana"))
     }
 
     @Test fun sanitizesNames() {

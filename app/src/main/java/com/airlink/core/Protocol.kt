@@ -100,7 +100,7 @@ object Protocol {
 }
 
 /** Versions up to 4 advertised "tag|name"; later ones add "~version" to the tag. */
-data class Advert(val tag: String, val version: Int, val name: String, val pairedOnly: Boolean = false)
+data class Advert(val tag: String, val version: Int, val name: String, val pairedOnly: Boolean = false, val tap: Boolean = false)
 
 fun parseAdvert(raw: String): Advert {
     val head = raw.substringBefore('|', "").split('~')
@@ -109,6 +109,7 @@ fun parseAdvert(raw: String): Advert {
         head.getOrNull(1)?.toIntOrNull() ?: 4,
         raw.substringAfter('|').take(30),
         head.getOrNull(2) == "p",
+        head.getOrNull(2) == "t",
     )
 }
 

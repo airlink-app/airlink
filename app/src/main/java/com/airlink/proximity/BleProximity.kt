@@ -45,6 +45,10 @@ class BleProximity(context: Context) {
 
     fun closest(): String? = closeness.closest(SystemClock.elapsedRealtime())
 
+    fun anyNearby() = closeness.anyAbove(-70.0, SystemClock.elapsedRealtime())
+
+    fun movedAway(tag: String) = closeness.movedAway(tag, SystemClock.elapsedRealtime())
+
     fun advertise(on: Boolean, tag: String) {
         if (on == advertising) return
         runCatching {
@@ -52,7 +56,7 @@ class BleProximity(context: Context) {
             if (on) {
                 val bytes = ByteArray(4) { tag.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
                 val settings = AdvertiseSettings.Builder()
-                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
                     .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
                     .setConnectable(false)
                     .build()

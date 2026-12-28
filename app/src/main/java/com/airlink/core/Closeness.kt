@@ -5,8 +5,8 @@ package com.airlink.core
  * so this highlights a choice for the person to confirm and never connects by itself.
  */
 class Closeness(
-    private val enter: Double = -45.0,
-    private val leave: Double = -53.0,
+    private val enter: Double = -48.0,
+    private val leave: Double = -56.0,
     private val margin: Double = 8.0,
     private val expiryMs: Long = 2500,
 ) {
@@ -33,10 +33,19 @@ class Closeness(
         val next = ranked.getOrNull(1)
         val needed = if (best?.key == held) leave else enter
         held = best?.takeIf {
-            it.value.samples >= 3 && it.value.rssi >= needed &&
+            it.value.samples >= 2 && it.value.rssi >= needed &&
                 (next == null || it.value.rssi - next.value.rssi >= margin)
         }?.key
         return held
+    }
+
+    /** Something is around, though not necessarily close: worth getting ready. */
+    fun anyAbove(rssi: Double, nowMs: Long) = readings.values.any { nowMs - it.at <= expiryMs && it.rssi >= rssi }
+
+    /** True only on a fresh, clearly weak reading; silence proves nothing. */
+    fun movedAway(tag: String, nowMs: Long): Boolean {
+        val r = readings[tag] ?: return false
+        return nowMs - r.at <= 1000 && r.rssi < leave - 6
     }
 
     fun clear() {

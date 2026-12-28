@@ -21,6 +21,15 @@ class ClosenessTest {
         assertNull(c.closest(300))
     }
 
+    @Test fun movedAwayNeedsAWeakReading() {
+        val c = Closeness()
+        c.seen("a", -40, 0)
+        assertEquals(false, c.movedAway("a", 0))
+        repeat(6) { c.seen("a", -85, 100L + it * 100) }
+        assertEquals(true, c.movedAway("a", 700))
+        assertEquals(false, c.movedAway("a", 9000))
+    }
+
     @Test fun ignoresFarDevices() {
         val c = Closeness()
         repeat(5) { c.seen("a", -70, it * 100L) }

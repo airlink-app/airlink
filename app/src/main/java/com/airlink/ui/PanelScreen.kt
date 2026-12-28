@@ -73,6 +73,8 @@ fun PanelScreen(
             else -> Screen.Choose
         }
         Phase.Connected -> Screen.Connected
+        Phase.Connecting, Phase.AwaitingApproval ->
+            if (state.linking && state.pairing != null) Screen.Pairing else Screen.Working
         Phase.Discovering -> Screen.Nearby
         Phase.Advertising -> Screen.Visible
         Phase.Confirm -> Screen.Code

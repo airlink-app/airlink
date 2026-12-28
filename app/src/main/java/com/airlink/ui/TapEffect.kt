@@ -55,7 +55,7 @@ internal fun TapPairing(state: UiState, paired: List<Person>, controller: Transf
                     translationY = (1f - enter.value) * -220.dp.toPx()
                 },
             ) {
-                Ring(progress.value, 208.dp) { Avatar(peer.name, saved?.avatar, 148.dp) }
+                Ring(if (progress.value < 1f) progress.value else null, 208.dp) { Avatar(peer.name, saved?.avatar, 148.dp) }
             }
             Spacer(Modifier.height(24.dp))
             Label(peer.name, 30.sp, FontWeight.Bold, align = TextAlign.Center)

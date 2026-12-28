@@ -90,3 +90,8 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - With Discovery on (Paired or Everyone), holding phones together links them from any screen, when unlocked.
   Needs "display over other apps"; without it a notification appears instead. Uses more battery.
 - Full-screen linking animation. It draws over the screen; it can't bend what is underneath.
+
+## New in 0.10.0: quicker, more reliable linking
+- Searches as soon as another phone is around, and dials during the animation instead of after it.
+- The dialled phone plays the animation too. Failed attempts retry twice.
+- Slightly more sensitive detection, and a faster beacon (more battery). Needs 0.10.0 on both phones.
