@@ -39,6 +39,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.delay
 import com.airlink.transfer.Peer
 import com.airlink.transfer.TAP_DURATION_MS
@@ -107,6 +108,7 @@ fun PanelScreen(
         // Darker when the phone can't blur, so white text stays readable.
         val shade = if (blurred) 0.6f else 0.9f
         val drag = remember { Animatable(0f) }
+        val hideAfter = with(LocalDensity.current) { 90.dp.toPx() }
         val scope = rememberCoroutineScope()
         val burst = remember(screen == Screen.Connected) { Animatable(0f) }
         LaunchedEffect(screen == Screen.Connected) {
@@ -146,7 +148,7 @@ fun PanelScreen(
                         Orientation.Vertical,
                         enabled = screen == Screen.Working,
                         onDragStopped = {
-                            if (drag.value > 90.dp.toPx()) {
+                            if (drag.value > hideAfter) {
                                 drag.animateTo(1500f, tween(220))
                                 onHide()
                                 drag.snapTo(0f)
