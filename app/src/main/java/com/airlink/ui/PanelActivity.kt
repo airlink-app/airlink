@@ -48,6 +48,7 @@ class PanelActivity : ComponentActivity() {
     private var deadline = 0L
     private var granted = false
     private var shared: List<Uri>? = null
+    private var shareTarget: String? = null
     /** Opened by holding phones together: close again if that is abandoned. */
     private var openedByTap = false
     private var pendingVisibility: Visibility? = null
@@ -106,7 +107,8 @@ class PanelActivity : ComponentActivity() {
                 onSend = { extend(); withWifi { picker.launch(arrayOf("*/*")) } },
                 onAccept = { extend(); withWifi { controller.acceptOffer() } },
                 needsWifi = needsWifi,
-                onReceive = { extend(); controller.receive() },
+                onReceive = { extend(); withWifi { controller.receive() } },
+                onHide = ::hidePanel,
                 onClose = ::close,
                 onSendUpdate = ::sendApp,
                 onVisibility = ::changeVisibility,
@@ -166,6 +168,8 @@ class PanelActivity : ComponentActivity() {
             if (ready && files != null && (!controller.busy || connected)) {
                 shared = null
                 controller.select(files)
+                shareTarget?.let(controller::prefer)
+                shareTarget = null
             }
             val now = controller.state.value
             if (openedByTap && now.phase == Phase.Idle && now.pairing == null && AirLinkApp.panelVisible) close()
@@ -184,6 +188,14 @@ class PanelActivity : ComponentActivity() {
 
     private fun startStandby() {
         runCatching { TransferService.start(this) }
+    }
+
+    /** The transfer carries on. The activity stays alive so access to the shared files isn't lost. */
+    private fun hidePanel() {
+        if (!Settings.canDrawOverlays(this)) toast("Still transferring. Open it again from the notification.")
+        AirLinkApp.panelVisible = false
+        runCatching { TransferService.start(this) }
+        moveTaskToBack(true)
     }
 
     /** Sending and accepting files require Wi-Fi: Bluetooth alone is far too slow. */
@@ -266,6 +278,7 @@ class PanelActivity : ComponentActivity() {
             }
             intent.clipData?.let { clip -> repeat(clip.itemCount) { i -> clip.getItemAt(i).uri?.let(::add) } }
         }.filter { it.scheme == "content" && it.authority?.startsWith(packageName) != true }.distinct()
+        shareTarget = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
         val text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         shared = when {
             uris.isNotEmpty() -> uris

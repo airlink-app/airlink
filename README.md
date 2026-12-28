@@ -99,3 +99,8 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 ## New in 0.11.0
 - Discovery and tap linking need only Bluetooth. Declining it leaves AirLink off.
 - Wi-Fi is asked for after linking, and is required to send or accept files. No internet needed.
+
+## New in 0.12.0
+- Paired devices appear directly in the system Share menu. (Apps can't add buttons inside Gallery or Files.)
+- Hold for 3 seconds to cancel. Swipe down or press back to hide; a bar at the bottom brings it back.
+- Speed tips and the measured average speed. Receive now asks for Wi-Fi first.

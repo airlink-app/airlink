@@ -73,6 +73,10 @@ class People(private val context: Context) {
         get() = Visibility.entries.getOrElse(prefs.getInt("visibility", 0)) { Visibility.Off }
         set(value) = prefs.edit().putInt("visibility", value.ordinal).apply()
 
+    init {
+        ShareTargets.publish(context, _paired.value)
+    }
+
     fun rename(name: String) {
         val clean = name.replace("|", "").take(30)
         _profile.value = Person("me", clean, _profile.value.avatar)
@@ -112,6 +116,7 @@ class People(private val context: Context) {
         }
         prefs.edit().putString("paired", json.toString()).apply()
         _paired.value = list.take(50)
+        ShareTargets.publish(context, _paired.value)
     }
 
     private fun load(): List<Person> = runCatching {

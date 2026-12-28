@@ -162,6 +162,8 @@ class TransferController(private val context: Context) {
     private var lastTick = 0L
     private var offering: Job? = null
     private var tapAttempts = 0
+    /** A paired device chosen in the Share menu: connect as soon as it shows up. */
+    private var preferred: String? = null
     private var dialedAt = 0L
 
     init {
@@ -377,6 +379,10 @@ class TransferController(private val context: Context) {
         }
     }
 
+    fun prefer(deviceId: String) {
+        preferred = deviceId
+    }
+
     fun discover() {
         searching = false
         set { copy(phase = Phase.Discovering, sending = true, peers = emptyList(), message = "") }
@@ -542,6 +548,7 @@ class TransferController(private val context: Context) {
         fromStandby = false
         tapping = false
         tapAttempts = 0
+        preferred = null
         offering = null
         incomingFiles.values.forEach { p -> p.asFile()?.asUri()?.let(store::discard) }
         incomingFiles.clear()
@@ -608,7 +615,7 @@ class TransferController(private val context: Context) {
     // ---- Nearby callbacks ----
 
     private val discovery = object : EndpointDiscoveryCallback() {
-        override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) =
+        override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) {
             set {
                 val advert = parseAdvert(info.endpointName)
                 val (tag, theirs) = advert
@@ -618,6 +625,13 @@ class TransferController(private val context: Context) {
                 // Replace an older entry from the same device so it isn't listed twice.
                 copy(peers = peers.filterNot { it.id == id || (tag.isNotEmpty() && it.tag == tag) } + Peer(id, name, tag, theirs))
             }
+            val wanted = preferred?.take(8) ?: return
+            if (phase != Phase.Discovering) return
+            _state.value.peers.firstOrNull { it.tag == wanted }?.let {
+                preferred = null
+                connect(it)
+            }
+        }
 
         override fun onEndpointLost(id: String) = set { copy(peers = peers.filterNot { it.id == id }) }
     }
@@ -852,7 +866,7 @@ class TransferController(private val context: Context) {
                 starting = true
                 scope.launch {
                     // Give the Wi-Fi upgrade a moment so the first file doesn't crawl over Bluetooth.
-                    withTimeoutOrNull(6000) { quality.first { it == BandwidthInfo.Quality.HIGH } }
+                    withTimeoutOrNull(12_000) { quality.first { it == BandwidthInfo.Quality.HIGH } }
                     startTransfer()
                     sendQueued()
                 }

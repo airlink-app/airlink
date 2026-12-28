@@ -1,0 +1,6 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target android:targetClass="com.airlink.ui.PanelActivity">
+        <data android:mimeType="*/*" />
+        <category android:name="com.airlink.category.SEND" />
+    </share-target>
+</shortcuts>

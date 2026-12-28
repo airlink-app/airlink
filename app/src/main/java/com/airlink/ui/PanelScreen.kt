@@ -13,7 +13,11 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.runtime.*
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +66,7 @@ fun PanelScreen(
     onVisibility: (Visibility) -> Unit,
     onAccept: () -> Unit,
     needsWifi: Boolean,
+    onHide: () -> Unit,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val me by controller.people.profile.collectAsStateWithLifecycle()
@@ -91,6 +96,7 @@ fun PanelScreen(
         BackHandler {
             when {
                 screen == Screen.Pairing -> controller.dismissPairing()
+                screen == Screen.Working -> onHide()
                 idle -> onClose()
                 else -> controller.cancel()
             }
@@ -99,7 +105,9 @@ fun PanelScreen(
         LaunchedEffect(Unit) { rise.animateTo(0f, spring(0.8f, 280f)) }
         val shape = RoundedCornerShape(44.dp)
         // Darker when the phone can't blur, so white text stays readable.
-        val shade = if (blurred) 0.34f else 0.82f
+        val shade = if (blurred) 0.6f else 0.9f
+        val drag = remember { Animatable(0f) }
+        val scope = rememberCoroutineScope()
         val burst = remember(screen == Screen.Connected) { Animatable(0f) }
         LaunchedEffect(screen == Screen.Connected) {
             if (screen == Screen.Connected) burst.animateTo(1f, tween(1100, easing = FastOutSlowInEasing))
@@ -115,7 +123,7 @@ fun PanelScreen(
         ) {
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 640.dp)
-                    .graphicsLayer { translationY = rise.value * size.height }
+                    .graphicsLayer { translationY = rise.value * size.height + drag.value }
                     .clip(shape)
                     .background(Color(0xFF25262B).copy(alpha = shade))
                     .background(
@@ -129,7 +137,28 @@ fun PanelScreen(
                     .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Box(Modifier.size(40.dp, 5.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.45f)))
+                // Swipe this area down during a transfer to tuck AirLink away.
+                Box(
+                    Modifier.fillMaxWidth().height(30.dp).draggable(
+                        rememberDraggableState { delta ->
+                            scope.launch { drag.snapTo((drag.value + delta).coerceAtLeast(0f)) }
+                        },
+                        Orientation.Vertical,
+                        enabled = screen == Screen.Working,
+                        onDragStopped = {
+                            if (drag.value > 90.dp.toPx()) {
+                                drag.animateTo(1500f, tween(220))
+                                onHide()
+                                drag.snapTo(0f)
+                            } else {
+                                drag.animateTo(0f, spring(0.7f, 400f))
+                            }
+                        },
+                    ),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    Box(Modifier.size(40.dp, 5.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.45f)))
+                }
                 AnimatedContent(
                     targetState = screen,
                     transitionSpec = {
@@ -153,7 +182,7 @@ fun PanelScreen(
                             Screen.Visible -> Visible(state, me, controller)
                             Screen.Code -> Code(state, controller)
                             Screen.Request -> Request(state, controller, onAccept)
-                            Screen.Working -> Working(state, controller)
+                            Screen.Working -> Working(state, controller, onHide)
                             Screen.Done -> Done(state, controller, onClose, onSendUpdate)
                         }
                     }
@@ -421,7 +450,7 @@ private fun Request(state: UiState, controller: TransferController, onAccept: ()
 }
 
 @Composable
-private fun Working(state: UiState, controller: TransferController) {
+private fun Working(state: UiState, controller: TransferController, onHide: () -> Unit) {
     val moving = state.phase == Phase.Transferring && state.total > 0
     val fraction by animateFloatAsState(
         if (state.total > 0) state.bytes.toFloat() / state.total else 0f, tween(400), label = "progress",
@@ -471,7 +500,25 @@ private fun Working(state: UiState, controller: TransferController) {
             }
         }
     }
-    Secondary("Cancel", onClick = controller::cancel)
+    val average = state.speed?.average ?: 0.0
+    if (moving && average > 0 && average < SLOW && SystemClock.elapsedRealtime() - state.startedAt > 6000) {
+        SpeedTips()
+    }
+    Secondary("Hide, keep transferring", onClick = onHide)
+    HoldButton("Hold to cancel", controller::cancel)
+}
+
+private const val SLOW = 3_000_000.0
+
+@Composable
+private fun SpeedTips() {
+    Card {
+        Label("Slower than it should be. Next time:", 14.sp, FontWeight.SemiBold)
+        Sub("• Turn Wi-Fi on for both phones before connecting")
+        Sub("• Disconnect both from Wi-Fi networks, leaving Wi-Fi on")
+        Sub("• Turn off hotspot, VPN and battery saver")
+        Sub("• Keep the phones within a few steps")
+    }
 }
 
 private fun duration(ms: Long) = "%d:%02d".format(ms / 60_000, ms / 1000 % 60)
@@ -529,7 +576,15 @@ private fun Done(
     }
     if (state.success) Label("Transfer complete", 24.sp, FontWeight.Bold)
     Label(state.message, 17.sp, FontWeight.Bold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center, lines = 4)
-    if (state.elapsedMs > 0) Sub("Time: ${duration(state.elapsedMs)}", align = TextAlign.Center)
+    if (state.elapsedMs > 0) {
+        val rate = if (state.success && state.total > 0) state.total * 1000 / state.elapsedMs.coerceAtLeast(1) else 0L
+        Sub(
+            "Time: ${duration(state.elapsedMs)}" +
+                if (rate > 0) " · ${fileSize(state.total)} at ${fileSize(rate)}/s" else "",
+            align = TextAlign.Center,
+        )
+        if (rate in 1 until SLOW.toLong() && state.total > 20_000_000) SpeedTips()
+    }
     if (state.peerVersion in 1 until controller.version) {
         Sub("${state.peerName} has an older AirLink.", align = TextAlign.Center)
         Secondary("Send them the update", onClick = onSendUpdate)

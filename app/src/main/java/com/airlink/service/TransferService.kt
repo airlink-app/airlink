@@ -12,6 +12,7 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.os.PowerManager
+import android.text.format.Formatter
 import com.airlink.AirLinkApp
 import com.airlink.people.Visibility
 import com.airlink.transfer.Phase
@@ -26,6 +27,24 @@ class TransferService : Service() {
     private var watcher: Job? = null
     private var wake: PowerManager.WakeLock? = null
     private var wifi: WifiManager.WifiLock? = null
+    private val bar by lazy {
+        MiniBar(this) {
+            startActivity(Intent(this, PanelActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
+    private fun updateBar(state: UiState) {
+        val moving = state.phase in listOf(Phase.Preparing, Phase.AwaitingApproval, Phase.Transferring, Phase.Verifying)
+        val finished = state.phase == Phase.Done && bar.shown
+        if (AirLinkApp.panelVisible || !(moving || finished)) return bar.hide()
+        val percent = if (state.total > 0) (state.bytes * 100 / state.total).toInt() else 0
+        if (finished) {
+            bar.show(if (state.success) "Transfer complete ✓" else state.message, if (state.success) 100 else percent)
+        } else {
+            val speed = state.speed?.let { " · ${Formatter.formatFileSize(this, it.current.toLong())}/s" } ?: ""
+            bar.show("${if (state.sending) "Sending" else "Receiving"} $percent%$speed  ⌃", percent)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -42,7 +61,6 @@ class TransferService : Service() {
         }
         running = true
         when (intent?.action) {
-            CANCEL -> controller.cancel()
             OFF -> controller.setVisibility(Visibility.Off)
         }
         watcher?.cancel()
@@ -58,13 +76,16 @@ class TransferService : Service() {
             if (!active && controller.visibility.value == Visibility.Off) break
             if (radiosOn()) controller.arm() else controller.disarm()
             holdLocks(active)
+            updateBar(controller.state.value)
             // A finished request nobody looked at must not block the next one.
             unseen = if (phase == Phase.Done && !AirLinkApp.panelVisible) unseen + 1 else 0
-            if (unseen > 10) controller.reset()
+            if (unseen > 20) controller.reset()
             manager.notify(1, notification(controller))
-            delay(1000)
+            delay(500)
         }
         holdLocks(false)
+        updateBar(controller.state.value)
+        if (bar.shown) delay(5000)
         delay(1500) // let the final message leave before the process loses foreground priority
         stopSelf()
     }
@@ -119,19 +140,18 @@ class TransferService : Service() {
         return builder.setContentTitle(title)
             .setContentText(state.peerName)
             .setProgress(100, percent, state.total == 0L)
-            .addAction(Notification.Action.Builder(null, "Cancel", action(CANCEL, 0)).build())
             .build()
     }
 
     override fun onDestroy() {
         running = false
         holdLocks(false)
+        bar.hide()
         scope.cancel()
     }
 
     companion object {
         private const val CHANNEL = "transfers"
-        private const val CANCEL = "com.airlink.CANCEL"
         private const val OFF = "com.airlink.OFF"
         var running = false
             private set
