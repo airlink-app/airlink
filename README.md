@@ -73,3 +73,9 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Batches: the next file is queued without waiting for the previous one to be verified. One overall bar.
 - Elapsed time. Wake and Wi-Fi locks during transfers.
 - Not included: sending to several devices at once. Speed has not been benchmarked.
+
+## New in 0.7.0: Universal Tap (first stage)
+- A Bluetooth LE beacon highlights the phone held close. The sender confirms, the receiver accepts. No NFC needed.
+- Signal thresholds are uncalibrated and need testing on real phones. The device list is always available.
+- Not yet: NFC handoff, QR pairing, sending to several devices.
+- The beacon carries the same short, stable device tag as the Nearby name, so a phone can be recognized again.

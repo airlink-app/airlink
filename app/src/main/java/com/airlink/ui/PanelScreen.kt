@@ -30,6 +30,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.airlink.people.Person
 import com.airlink.people.Visibility
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalView
 import kotlinx.coroutines.delay
 import com.airlink.transfer.Peer
 import com.airlink.transfer.Phase
@@ -230,23 +235,81 @@ private fun Arrow(up: Boolean) {
 
 @Composable
 private fun Nearby(state: UiState, paired: List<Person>, controller: TransferController) {
-    Header("Choose a device", "${state.selected.size} file(s) · ${fileSize(state.total)}")
-    Card {
-        if (state.peers.isEmpty()) {
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                Radar { Box(Modifier.size(14.dp).clip(CircleShape).background(Color.White)) }
-                Sub("On the other phone, tap Receive", align = TextAlign.Center)
+    val nearest by controller.nearest.collectAsStateWithLifecycle()
+    val close = state.peers.firstOrNull { it.tag == nearest }
+    val view = LocalView.current
+    LaunchedEffect(close?.id) {
+        if (close != null) view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+    }
+    Header("Universal Tap", "${state.selected.size} file(s) · ${fileSize(state.total)}")
+    if (close != null) {
+        val saved = paired.firstOrNull { it.id.startsWith(close.tag) }
+        Card {
+            Column(
+                Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Radar { Avatar(close.name, saved?.avatar, 96.dp) }
+                Label("Device detected", 13.sp, color = Green)
+                Label(close.name, 22.sp, FontWeight.Bold, align = TextAlign.Center)
             }
-        } else {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                state.peers.forEach { peer -> key(peer.id) { PeerBubble(peer, paired, controller) } }
+        }
+        Primary("Send to ${close.name}") { controller.connect(close) }
+    } else {
+        Card {
+            Column(
+                Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Phones(searching = true)
+                Label("Bring devices close together", 17.sp, FontWeight.Bold, align = TextAlign.Center)
+                Sub(
+                    if (state.peers.isEmpty()) "Looking for nearby devices… On the other phone, tap Receive."
+                    else "Or choose a device below",
+                    align = TextAlign.Center,
+                )
             }
+        }
+    }
+    if (state.peers.isNotEmpty()) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            state.peers.forEach { peer -> key(peer.id) { PeerBubble(peer, paired, controller) } }
         }
     }
     if (state.message.isNotEmpty()) Sub(state.message, align = TextAlign.Center)
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Secondary("Cancel", Modifier.weight(1f), controller::cancel)
         Secondary("Search again", Modifier.weight(1f), controller::discover)
+    }
+}
+
+/** Two phones drifting together with a glow where they meet. */
+@Composable
+private fun Phones(searching: Boolean) {
+    val t by rememberInfiniteTransition(label = "phones").animateFloat(
+        0f, 1f,
+        infiniteRepeatable(tween(if (searching) 1500 else 800, easing = FastOutSlowInEasing), RepeatMode.Reverse),
+        label = "approach",
+    )
+    Canvas(Modifier.fillMaxWidth().height(150.dp)) {
+        val w = 62.dp.toPx()
+        val h = 122.dp.toPx()
+        val gap = 8.dp.toPx() + (1f - t) * 46.dp.toPx()
+        val top = (size.height - h) / 2
+        val centre = size.width / 2
+        val glow = 30.dp.toPx() + t * 34.dp.toPx()
+        drawCircle(
+            Brush.radialGradient(
+                listOf(Color(0xFF64D2FF).copy(alpha = 0.2f + 0.6f * t), Color.Transparent),
+                Offset(centre, size.height / 2), glow,
+            ),
+            glow, Offset(centre, size.height / 2),
+        )
+        listOf(centre - gap / 2 - w, centre + gap / 2).forEach { x ->
+            val corner = CornerRadius(16.dp.toPx())
+            drawRoundRect(Color.White.copy(alpha = 0.16f), Offset(x, top), Size(w, h), corner)
+            drawRoundRect(Color.White.copy(alpha = 0.75f), Offset(x, top), Size(w, h), corner, Stroke(1.5.dp.toPx()))
+        }
     }
 }
 
@@ -277,6 +340,7 @@ private fun Visible(state: UiState, me: Person, controller: TransferController) 
         if (failed) state.message else "Nearby phones see you as ${me.name}",
     )
     Radar { Avatar(me.name, me.avatar, 96.dp) }
+    if (!failed) Label("Bring devices close together", 17.sp, FontWeight.Bold, align = TextAlign.Center)
     if (failed) Primary("Try again", onClick = controller::receive)
     Secondary("Stop", onClick = controller::cancel)
 }
@@ -333,7 +397,13 @@ private fun Working(state: UiState, controller: TransferController) {
         if (state.link.isEmpty()) null else if (fast) "FAST" else "SLOWER",
         if (fast) Color(0xFF248A3D) else Orange,
     )
-    Ring(if (moving) fraction else null, 188.dp) {
+    if (state.phase == Phase.Connecting || state.phase == Phase.AwaitingApproval) {
+        Phones(searching = false)
+        Sub(
+            if (state.phase == Phase.Connecting) "Establishing secure connection…" else "Connected to ${state.peerName}",
+            align = TextAlign.Center,
+        )
+    } else Ring(if (moving) fraction else null, 188.dp) {
         if (moving) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Label("${(fraction * 100).toInt()}%", 42.sp, FontWeight.Bold)
@@ -391,6 +461,10 @@ private fun Done(
     val pop = remember { Animatable(0.4f) }
     LaunchedEffect(Unit) { pop.animateTo(1f, spring(0.45f, 260f)) }
     LaunchedEffect(Unit) { draw.animateTo(1f, tween(500, delayMillis = 180)) }
+    val view = LocalView.current
+    LaunchedEffect(Unit) {
+        if (state.success) view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+    }
     Box(
         Modifier.graphicsLayer { scaleX = pop.value; scaleY = pop.value }.size(112.dp).clip(CircleShape)
             .background(if (state.success) Green else Orange),
@@ -411,7 +485,8 @@ private fun Done(
             Label("!", 56.sp, FontWeight.Bold, Color.White)
         }
     }
-    Label(state.message, 20.sp, FontWeight.Bold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center, lines = 4)
+    if (state.success) Label("Transfer complete", 24.sp, FontWeight.Bold)
+    Label(state.message, 17.sp, FontWeight.Bold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center, lines = 4)
     if (state.elapsedMs > 0) Sub("Time: ${duration(state.elapsedMs)}", align = TextAlign.Center)
     if (state.peerVersion in 1 until controller.version) {
         Sub("${state.peerName} has an older AirLink.", align = TextAlign.Center)

@@ -5,6 +5,8 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import com.airlink.AirLinkApp
+import com.airlink.proximity.BleProximity
 import com.airlink.core.Msg
 import com.airlink.core.Protocol
 import com.airlink.core.Speed
@@ -115,6 +117,7 @@ class TransferController(private val context: Context) {
     private var nextIndex = 0
     private var lastProgress = 0L
     private val saving = Mutex()
+    private val ble = BleProximity(context)
     private var doneBytes = 0L
     private var meter: SpeedMeter? = null
     private var accepted = false
@@ -124,6 +127,28 @@ class TransferController(private val context: Context) {
     private fun set(change: UiState.() -> UiState) = _state.update(change)
 
     val busy get() = phase !in listOf(Phase.Idle, Phase.Discovering, Phase.Advertising, Phase.Done)
+
+    private val _nearest = MutableStateFlow<String?>(null)
+    /** Tag of the phone that appears to be held close. */
+    val nearest = _nearest.asStateFlow()
+
+    init {
+        // Keeps the beacon and scanner matched to what the app is doing, and off otherwise.
+        CoroutineScope(Dispatchers.Main).launch {
+            while (true) {
+                if (ble.bluetoothOn) {
+                    ble.advertise(armed || phase == Phase.Advertising, identity.id.take(8))
+                    val looking = phase == Phase.Discovering && AirLinkApp.panelVisible
+                    ble.scan(looking)
+                    _nearest.value = if (looking) ble.closest() else null
+                } else {
+                    ble.reset()
+                    _nearest.value = null
+                }
+                delay(if (phase == Phase.Discovering) 300 else 1000)
+            }
+        }
+    }
 
     // ---- entry points from the UI ----
 
