@@ -49,6 +49,8 @@ class Identity {
     }
 }
 
+enum class Visibility { Off, Paired, Everyone }
+
 class Person(val id: String, val name: String, val avatar: ByteArray?)
 
 /** My profile and the devices paired before, kept on this phone only. */
@@ -66,6 +68,10 @@ class People(private val context: Context) {
     var onMinutes: Int
         get() = prefs.getInt("minutes", 3)
         set(value) = prefs.edit().putInt("minutes", value).apply()
+
+    var visibility: Visibility
+        get() = Visibility.entries.getOrElse(prefs.getInt("visibility", 0)) { Visibility.Off }
+        set(value) = prefs.edit().putInt("visibility", value.ordinal).apply()
 
     fun rename(name: String) {
         val clean = name.replace("|", "").take(30)

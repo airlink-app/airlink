@@ -65,3 +65,11 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Works with 0.3.0 and 0.4.0 (not older). Unknown future messages are ignored.
 - Shows when the other phone is on a different version. The newer phone can send the app over AirLink.
 - Shared text and links arrive as a .txt file. Folders are not supported.
+
+## New in 0.6.0
+- Discovery setting (Off, Paired, Everyone) keeps the phone reachable in the background, with a notification.
+  Requests pop up if "display over other apps" is allowed; otherwise they arrive as a notification.
+  After a reboot or force stop, open AirLink from quick settings once to resume.
+- Batches: the next file is queued without waiting for the previous one to be verified. One overall bar.
+- Elapsed time. Wake and Wi-Fi locks during transfers.
+- Not included: sending to several devices at once. Speed has not been benchmarked.

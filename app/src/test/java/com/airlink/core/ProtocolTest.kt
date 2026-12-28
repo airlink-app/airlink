@@ -45,6 +45,7 @@ class ProtocolTest {
         assertEquals(Msg.Unknown, Protocol.decode(byteArrayOf(3, 99, 1, 2)))
         assertEquals(Advert("abcd1234", 4, "Ana"), parseAdvert("abcd1234|Ana"))
         assertEquals(Advert("abcd1234", 7, "Ana"), parseAdvert("abcd1234~7|Ana"))
+        assertEquals(Advert("abcd1234", 6, "AirLink", true), parseAdvert("abcd1234~6~p|AirLink"))
     }
 
     @Test fun sanitizesNames() {

@@ -6,12 +6,15 @@ import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import com.airlink.AirLinkApp
+import com.airlink.people.Visibility
 import com.airlink.ui.PanelActivity
 
 /** Quick settings button that opens AirLink on the Send / Receive screen. */
 class AirLinkTile : TileService() {
     override fun onStartListening() {
-        qsTile?.apply { state = Tile.STATE_INACTIVE; updateTile() }
+        val visible = (application as AirLinkApp).controller.visibility.value != Visibility.Off
+        qsTile?.apply { state = if (visible) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE; updateTile() }
     }
 
     override fun onClick() {

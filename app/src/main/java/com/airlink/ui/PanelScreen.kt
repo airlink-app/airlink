@@ -28,6 +28,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.airlink.people.Person
+import com.airlink.people.Visibility
+import android.os.SystemClock
+import kotlinx.coroutines.delay
 import com.airlink.transfer.Peer
 import com.airlink.transfer.Phase
 import com.airlink.transfer.TransferController
@@ -50,10 +53,12 @@ fun PanelScreen(
     onReceive: () -> Unit,
     onClose: () -> Unit,
     onSendUpdate: () -> Unit,
+    onVisibility: (Visibility) -> Unit,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val me by controller.people.profile.collectAsStateWithLifecycle()
     val paired by controller.people.paired.collectAsStateWithLifecycle()
+    val visibility by controller.visibility.collectAsStateWithLifecycle()
 
     val screen = when (state.phase) {
         Phase.Idle -> if (ready) Screen.Choose else Screen.Setup
@@ -113,7 +118,7 @@ fun PanelScreen(
                     ) {
                         when (target) {
                             Screen.Setup -> Setup(bluetoothOn, wifiOn, time, onBluetooth, onWifi, onClose)
-                            Screen.Choose -> Choose(me, time, onSend, onReceive, onClose)
+                            Screen.Choose -> Choose(me, time, visibility, onVisibility, onSend, onReceive, onClose)
                             Screen.Nearby -> Nearby(state, paired, controller)
                             Screen.Visible -> Visible(state, me, controller)
                             Screen.Code -> Code(state, controller)
@@ -145,7 +150,10 @@ private fun Setup(
 }
 
 @Composable
-private fun Choose(me: Person, time: String, onSend: () -> Unit, onReceive: () -> Unit, onClose: () -> Unit) {
+private fun Choose(
+    me: Person, time: String, visibility: Visibility, onVisibility: (Visibility) -> Unit,
+    onSend: () -> Unit, onReceive: () -> Unit, onClose: () -> Unit,
+) {
     Header(me.name, "Ready to share", "ON $time", Color(0xFF248A3D))
     Appear(0) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -153,7 +161,38 @@ private fun Choose(me: Person, time: String, onSend: () -> Unit, onReceive: () -
             Action("Receive", "Be visible", up = false, Modifier.weight(1f), onReceive)
         }
     }
-    Appear(1) { Secondary("Turn off", onClick = onClose) }
+    Appear(1) {
+        Card {
+            Label("Discovery", 16.sp, FontWeight.SemiBold)
+            Row(
+                Modifier.fillMaxWidth().clip(CircleShape).background(Color.White.copy(alpha = 0.14f)).padding(3.dp),
+            ) {
+                listOf(Visibility.Off, Visibility.Paired, Visibility.Everyone).forEach { option ->
+                    val selected = option == visibility
+                    Pressable(Modifier.weight(1f), { onVisibility(option) }) {
+                        Box(
+                            Modifier.fillMaxWidth().height(40.dp).clip(CircleShape)
+                                .background(if (selected) Color.White else Color.Transparent),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Label(
+                                option.name, 14.sp, FontWeight.SemiBold,
+                                if (selected) Color(0xFF111114) else Color.White,
+                            )
+                        }
+                    }
+                }
+            }
+            Sub(
+                when (visibility) {
+                    Visibility.Off -> "Nobody can find you unless you tap Receive."
+                    Visibility.Paired -> "Only paired devices can reach you, even with this closed."
+                    Visibility.Everyone -> "Anyone nearby can send you a request, even with this closed."
+                },
+            )
+        }
+    }
+    Appear(2) { Secondary(if (visibility == Visibility.Off) "Turn off" else "Close", onClick = onClose) }
 }
 
 @Composable
@@ -304,7 +343,12 @@ private fun Working(state: UiState, controller: TransferController) {
             Avatar(state.peerName.ifEmpty { "?" }, state.peerAvatar, 120.dp)
         }
     }
-    if (state.currentFile.isNotEmpty()) Label(state.currentFile, align = TextAlign.Center, lines = 1)
+    if (state.fileCount > 0) {
+        Sub("${state.fileCount} file(s) · ${fileSize(state.total)}", align = TextAlign.Center)
+    } else if (state.currentFile.isNotEmpty()) {
+        Label(state.currentFile, align = TextAlign.Center, lines = 1)
+    }
+    if (state.startedAt > 0) Elapsed(state.startedAt)
     if (moving) {
         Card {
             Bar(fraction)
@@ -316,6 +360,19 @@ private fun Working(state: UiState, controller: TransferController) {
         }
     }
     Secondary("Cancel", onClick = controller::cancel)
+}
+
+private fun duration(ms: Long) = "%d:%02d".format(ms / 60_000, ms / 1000 % 60)
+
+@Composable
+private fun Elapsed(startedAt: Long) {
+    val now by produceState(SystemClock.elapsedRealtime(), startedAt) {
+        while (true) {
+            value = SystemClock.elapsedRealtime()
+            delay(500)
+        }
+    }
+    Sub("Elapsed ${duration((now - startedAt).coerceAtLeast(0))}", align = TextAlign.Center)
 }
 
 @Composable
@@ -355,6 +412,7 @@ private fun Done(
         }
     }
     Label(state.message, 20.sp, FontWeight.Bold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center, lines = 4)
+    if (state.elapsedMs > 0) Sub("Time: ${duration(state.elapsedMs)}", align = TextAlign.Center)
     if (state.peerVersion in 1 until controller.version) {
         Sub("${state.peerName} has an older AirLink.", align = TextAlign.Center)
         Secondary("Send them the update", onClick = onSendUpdate)

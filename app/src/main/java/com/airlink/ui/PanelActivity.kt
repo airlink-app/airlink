@@ -11,6 +11,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import com.airlink.files.FileStore
+import com.airlink.people.Visibility
+import com.airlink.service.TransferService
 import java.io.File
 import android.provider.Settings
 import android.view.WindowManager
@@ -89,6 +91,7 @@ class PanelActivity : ComponentActivity() {
                 onReceive = { extend(); controller.receive() },
                 onClose = ::close,
                 onSendUpdate = ::sendApp,
+                onVisibility = ::changeVisibility,
             )
         }
         if (savedInstanceState == null) {
@@ -110,11 +113,13 @@ class PanelActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        AirLinkApp.panelVisible = true
         controller.resume()
     }
 
     override fun onStop() {
         if (!isChangingConfigurations) controller.pause()
+        AirLinkApp.panelVisible = false
         super.onStop()
     }
 
@@ -134,10 +139,33 @@ class PanelActivity : ComponentActivity() {
                 shared = null
                 controller.select(files)
             }
-            if (controller.busy) extend()
+            if (controller.busy) {
+                extend()
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            if (ready && controller.visibility.value != Visibility.Off && !TransferService.running) startStandby()
             secondsLeft = ((deadline - SystemClock.elapsedRealtime()) / 1000).coerceAtLeast(0)
             if (secondsLeft == 0L) close()
             delay(500)
+        }
+    }
+
+    private fun startStandby() {
+        runCatching { TransferService.start(this) }
+    }
+
+    private fun changeVisibility(value: Visibility) {
+        extend()
+        controller.setVisibility(value)
+        if (value == Visibility.Off) return
+        startStandby()
+        if (!Settings.canDrawOverlays(this)) {
+            toast("Allow AirLink to display over other apps, so requests can pop up.")
+            startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")),
+            )
         }
     }
 

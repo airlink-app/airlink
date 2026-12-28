@@ -16,6 +16,7 @@ import com.airlink.core.verifySignature
 import com.airlink.people.Identity
 import com.airlink.people.People
 import com.airlink.people.Person
+import com.airlink.people.Visibility
 import com.airlink.files.FileStore
 import com.airlink.files.Prepared
 import com.airlink.files.SourceFile
@@ -27,6 +28,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Offered, Transferring, Verifying, Done }
 
@@ -50,6 +53,9 @@ data class UiState(
     val link: String = "",
     val peerVersion: Int = 0,
     val peerAvatar: ByteArray? = null,
+    val startedAt: Long = 0,
+    val elapsedMs: Long = 0,
+    val fileCount: Int = 0,
 )
 
 /**
@@ -67,7 +73,20 @@ class TransferController(private val context: Context) {
     val people = People(context)
     @Suppress("DEPRECATION")
     val version = context.packageManager.getPackageInfo(context.packageName, 0).versionCode
-    private val advertisedName get() = "${identity.id.take(8)}~$version|${people.profile.value.name}"
+
+    private val _visibility = MutableStateFlow(people.visibility)
+    val visibility = _visibility.asStateFlow()
+    /** True while advertising in the background for incoming requests. */
+    private var armed = false
+    private var fromStandby = false
+    var onIncoming: () -> Unit = {}
+
+    /** In paired-only mode the name is withheld and other phones hide us unless they saved us. */
+    private fun advertisedName(): String {
+        val pairedOnly = armed && _visibility.value == Visibility.Paired
+        val tag = "${identity.id.take(8)}~$version"
+        return if (pairedOnly) "$tag~p|AirLink" else "$tag|${people.profile.value.name}"
+    }
 
     private var token = ByteArray(0)
     private var peer: Person? = null
@@ -90,9 +109,12 @@ class TransferController(private val context: Context) {
     private val incomingFiles = mutableMapOf<Long, Payload>()
     private val incomingIndex = mutableMapOf<Long, Int>()
     private val arrived = mutableSetOf<Long>()
-    private var outgoingId: Long? = null
-    private var outgoingDescriptor: ParcelFileDescriptor? = null
-    private var outgoingIndex = 0
+    private val outgoing = mutableMapOf<Long, Int>()
+    private val descriptors = mutableMapOf<Long, ParcelFileDescriptor>()
+    private val inFlight = mutableMapOf<Long, Long>()
+    private var nextIndex = 0
+    private var lastProgress = 0L
+    private val saving = Mutex()
     private var doneBytes = 0L
     private var meter: SpeedMeter? = null
     private var accepted = false
@@ -122,6 +144,8 @@ class TransferController(private val context: Context) {
 
     fun discover() {
         set { copy(phase = Phase.Discovering, sending = true, peers = emptyList(), message = "") }
+        armed = false
+        client.stopAdvertising()
         client.stopDiscovery()
         client.startDiscovery(serviceId, discovery, DiscoveryOptions.Builder().setStrategy(strategy).build())
             .addOnFailureListener { set { copy(message = "Couldn't search. Check Bluetooth, Wi-Fi and permissions.") } }
@@ -131,9 +155,39 @@ class TransferController(private val context: Context) {
         if (busy) return
         reset()
         set { copy(phase = Phase.Advertising, sending = false) }
-        client.startAdvertising(advertisedName, serviceId, lifecycle, AdvertisingOptions.Builder()
+        client.startAdvertising(advertisedName(), serviceId, lifecycle, AdvertisingOptions.Builder()
             .setStrategy(strategy).setConnectionType(ConnectionType.DISRUPTIVE).build())
             .addOnFailureListener { set { copy(message = "Check Bluetooth, Wi-Fi and permissions, then try again.") } }
+    }
+
+    fun setVisibility(value: Visibility) {
+        people.visibility = value
+        _visibility.value = value
+        if (armed) {
+            armed = false
+            client.stopAdvertising()
+        }
+        arm()
+    }
+
+    /** Stays discoverable while idle, if the person turned that on. */
+    fun arm() {
+        if (armed || phase != Phase.Idle || _visibility.value == Visibility.Off) return
+        armed = true
+        client.startAdvertising(
+            advertisedName(), serviceId, lifecycle,
+            AdvertisingOptions.Builder().setStrategy(strategy).setConnectionType(ConnectionType.DISRUPTIVE).build(),
+        ).addOnFailureListener {
+            armed = false
+            Log.w("AirLink", "Couldn't become discoverable", it)
+        }
+    }
+
+    /** Radios went off: advertise again when they return. */
+    fun disarm() {
+        if (!armed) return
+        armed = false
+        client.stopAdvertising()
     }
 
     fun connect(peer: Peer) {
@@ -142,7 +196,7 @@ class TransferController(private val context: Context) {
         set { copy(phase = Phase.Connecting, peerName = peer.name) }
         client.stopDiscovery()
         client.requestConnection(
-            advertisedName, peer.id, lifecycle,
+            advertisedName(), peer.id, lifecycle,
             ConnectionOptions.Builder().setConnectionType(ConnectionType.DISRUPTIVE).build(),
         )
             .addOnFailureListener { fail("Couldn't connect. Try again.", it) }
@@ -198,7 +252,7 @@ class TransferController(private val context: Context) {
 
     fun cancel() {
         if (endpoint != null && busy) {
-            outgoingId?.let { client.cancelPayload(it) }
+            outgoing.keys.forEach { client.cancelPayload(it) }
             incomingFiles.keys.forEach { client.cancelPayload(it) }
             send(Msg.Cancel)
             finish("Transfer cancelled.")
@@ -209,7 +263,9 @@ class TransferController(private val context: Context) {
 
     /** Called when the app leaves the screen: never stay visible or searching in the background. */
     fun pause() {
-        if (phase == Phase.Advertising) client.stopAdvertising()
+        if (phase == Phase.Advertising) {
+            if (_visibility.value != Visibility.Off) reset() else client.stopAdvertising()
+        }
         if (phase == Phase.Discovering) client.stopDiscovery()
     }
 
@@ -226,13 +282,19 @@ class TransferController(private val context: Context) {
         client.stopAllEndpoints()
         release()
         endpoint = null
+        armed = false
         _state.value = UiState()
+        // Posted, so a caller that immediately starts something else wins.
+        scope.launch(Dispatchers.Main) { arm() }
     }
 
     private fun release() {
-        runCatching { outgoingDescriptor?.close() }
-        outgoingDescriptor = null
-        outgoingId = null
+        descriptors.values.forEach { runCatching { it.close() } }
+        descriptors.clear()
+        outgoing.clear()
+        inFlight.clear()
+        nextIndex = 0
+        fromStandby = false
         incomingFiles.values.forEach { p -> p.asFile()?.asUri()?.let(store::discard) }
         incomingFiles.clear()
         incomingIndex.clear()
@@ -263,8 +325,15 @@ class TransferController(private val context: Context) {
         scope = newScope()
         client.stopDiscovery()
         client.stopAdvertising()
+        armed = false
         release()
-        set { copy(phase = Phase.Done, message = message, success = success) }
+        val now = SystemClock.elapsedRealtime()
+        set {
+            copy(
+                phase = Phase.Done, message = message, success = success,
+                elapsedMs = if (startedAt > 0) now - startedAt else 0,
+            )
+        }
         scope.launch {
             delay(1000)
             id?.let { client.disconnectFromEndpoint(it) }
@@ -282,8 +351,9 @@ class TransferController(private val context: Context) {
     }
 
     private fun startTransfer() {
-        meter = SpeedMeter(SystemClock.elapsedRealtime())
-        set { copy(phase = Phase.Transferring) }
+        val now = SystemClock.elapsedRealtime()
+        meter = SpeedMeter(now)
+        set { copy(phase = Phase.Transferring, startedAt = now, currentFile = "") }
     }
 
     // ---- Nearby callbacks ----
@@ -291,7 +361,11 @@ class TransferController(private val context: Context) {
     private val discovery = object : EndpointDiscoveryCallback() {
         override fun onEndpointFound(id: String, info: DiscoveredEndpointInfo) =
             set {
-                val (tag, theirs, name) = parseAdvert(info.endpointName)
+                val advert = parseAdvert(info.endpointName)
+                val (tag, theirs) = advert
+                val saved = people.paired.value.firstOrNull { tag.isNotEmpty() && it.id.startsWith(tag) }
+                if (advert.pairedOnly && saved == null) return@set this
+                val name = if (advert.pairedOnly) saved!!.name else advert.name
                 // Replace an older entry from the same device so it isn't listed twice.
                 copy(peers = peers.filterNot { it.id == id || (tag.isNotEmpty() && it.tag == tag) } + Peer(id, name, tag, theirs))
             }
@@ -301,12 +375,15 @@ class TransferController(private val context: Context) {
 
     private val lifecycle = object : ConnectionLifecycleCallback() {
         override fun onConnectionInitiated(id: String, info: ConnectionInfo) {
-            val expected = phase == Phase.Advertising || (phase == Phase.Connecting && id == endpoint)
+            val standby = armed && phase == Phase.Idle
+            val expected = standby || phase == Phase.Advertising || (phase == Phase.Connecting && id == endpoint)
             if (!expected) {
                 client.rejectConnection(id)
                 return
             }
             endpoint = id
+            fromStandby = standby
+            armed = false
             client.stopAdvertising()
             token = info.rawAuthenticationToken
             val advert = parseAdvert(info.endpointName)
@@ -325,9 +402,8 @@ class TransferController(private val context: Context) {
             if (!resolution.status.isSuccess) return fail("The connection was declined or failed.")
             runCatching { TransferService.start(context) }
                 .onFailure { Log.w("AirLink", "Foreground service not started", it) }
-            val me = people.profile.value
-            val signature = identity.sign(handshakeData(token, _state.value.sending))
-            send(Msg.Hello(me.name, identity.publicKey, signature, me.avatar ?: ByteArray(0)))
+            // In paired-only mode, say nothing about ourselves until the caller proves who they are.
+            if (!(fromStandby && _visibility.value == Visibility.Paired)) sendHello()
         }
 
         override fun onBandwidthChanged(id: String, info: BandwidthInfo) {
@@ -346,6 +422,12 @@ class TransferController(private val context: Context) {
         }
     }
 
+    private fun sendHello() {
+        val me = people.profile.value
+        val signature = identity.sign(handshakeData(token, _state.value.sending))
+        send(Msg.Hello(me.name, identity.publicKey, signature, me.avatar ?: ByteArray(0)))
+    }
+
     private fun offerFiles() {
         set { copy(phase = Phase.Preparing) }
         scope.launch {
@@ -361,7 +443,7 @@ class TransferController(private val context: Context) {
                 return@launch fail("A file couldn't be read. Share it again.", e)
             }
             val total = prepared.sumOf { it.size }
-            set { copy(phase = Phase.AwaitingApproval, total = total) }
+            set { copy(phase = Phase.AwaitingApproval, total = total, fileCount = prepared.size) }
             send(Msg.Offer(prepared.size, total))
             prepared.forEachIndexed { i, p ->
                 send(Msg.Item(i, p.source.name, p.source.mime, p.size))
@@ -369,15 +451,18 @@ class TransferController(private val context: Context) {
         }
     }
 
+    /** Keeps the next file queued behind the current one, without waiting for the receiver to save it. */
+    private fun sendQueued() {
+        while (phase != Phase.Done && nextIndex < prepared.size && outgoing.size < 2) sendFile(nextIndex++)
+    }
+
     private fun sendFile(index: Int) {
         val file = prepared[index]
-        outgoingIndex = index
         try {
             val descriptor = store.openForSend(file)
-            outgoingDescriptor = descriptor
             val payload = Payload.fromFile(descriptor)
-            outgoingId = payload.id
-            set { copy(phase = Phase.Transferring, currentFile = file.source.name) }
+            descriptors[payload.id] = descriptor
+            outgoing[payload.id] = index
             send(Msg.Sending(index, payload.id))
             client.sendPayload(endpoint!!, payload).addOnFailureListener { fail("Couldn't send the file.", it) }
             scope.launch {
@@ -412,16 +497,26 @@ class TransferController(private val context: Context) {
 
         override fun onPayloadTransferUpdate(id: String, update: PayloadTransferUpdate) {
             val pid = update.payloadId
-            val mine = pid == outgoingId
+            val mine = pid in outgoing
             if (id != endpoint || phase == Phase.Done || (!mine && pid !in incomingFiles)) return
             when (update.status) {
-                PayloadTransferUpdate.Status.IN_PROGRESS -> progress(update.bytesTransferred)
+                PayloadTransferUpdate.Status.IN_PROGRESS -> {
+                    inFlight[pid] = update.bytesTransferred
+                    progress()
+                }
                 PayloadTransferUpdate.Status.SUCCESS -> {
                     if (mine) {
-                        progress(prepared[outgoingIndex].size)
-                        set { copy(phase = Phase.Verifying) }
-                    } else {
-                        arrived += pid
+                        val index = outgoing.remove(pid)!!
+                        runCatching { descriptors.remove(pid)?.close() }
+                        inFlight.remove(pid)
+                        doneBytes += prepared[index].size
+                        progress(force = true)
+                        sendQueued()
+                        if (outgoing.isEmpty() && phase == Phase.Transferring) set { copy(phase = Phase.Verifying) }
+                    } else if (arrived.add(pid)) {
+                        inFlight.remove(pid)
+                        doneBytes += update.totalBytes.coerceAtLeast(0)
+                        progress(force = true)
                         verify(pid)
                     }
                 }
@@ -430,9 +525,13 @@ class TransferController(private val context: Context) {
         }
     }
 
-    private fun progress(current: Long) {
-        val bytes = doneBytes + current
-        val speed = meter?.sample(bytes, _state.value.total, SystemClock.elapsedRealtime())
+    /** One overall figure for the whole batch, refreshed a few times a second to keep the screen smooth. */
+    private fun progress(force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastProgress < 200) return
+        lastProgress = now
+        val bytes = (doneBytes + inFlight.values.sum()).coerceAtMost(_state.value.total)
+        val speed = meter?.sample(bytes, _state.value.total, now)
         set { copy(bytes = bytes, speed = speed) }
     }
 
@@ -446,8 +545,13 @@ class TransferController(private val context: Context) {
                     return fail("Couldn't verify the other device.")
                 }
                 val other = Person(deviceId(msg.publicKey), msg.name, msg.avatar.takeIf { it.isNotEmpty() })
+                if (fromStandby && _visibility.value == Visibility.Paired) {
+                    if (!people.isPaired(other.id)) return reset()
+                    sendHello()
+                }
                 peer = other
                 set { copy(peerName = other.name, peerAvatar = other.avatar) }
+                if (fromStandby) onIncoming()
                 send(Msg.Trust(people.isPaired(other.id)))
                 evaluateTrust()
             }
@@ -457,7 +561,6 @@ class TransferController(private val context: Context) {
             !sending && msg is Msg.Item && phase == Phase.AwaitingApproval -> addItem(msg)
             !sending && msg is Msg.Sending && accepted && msg.index in items -> {
                 incomingIndex[msg.payloadId] = msg.index
-                set { copy(phase = Phase.Transferring, currentFile = items.getValue(msg.index).name) }
                 verify(msg.payloadId)
             }
             sending && msg is Msg.Accept && phase == Phase.AwaitingApproval && prepared.isNotEmpty() && !starting -> {
@@ -466,7 +569,7 @@ class TransferController(private val context: Context) {
                     // Give the Wi-Fi upgrade a moment so the first file doesn't crawl over Bluetooth.
                     withTimeoutOrNull(6000) { quality.first { it == BandwidthInfo.Quality.HIGH } }
                     startTransfer()
-                    sendFile(0)
+                    sendQueued()
                 }
             }
             !sending && msg is Msg.Hash && accepted && msg.index in items -> {
@@ -474,14 +577,12 @@ class TransferController(private val context: Context) {
                 incomingIndex.filterValues { it == msg.index }.keys.toList().forEach(::verify)
             }
             sending && msg is Msg.Reject -> finish("The receiver declined, or doesn't have enough space.")
-            sending && msg is Msg.Result && msg.index == outgoingIndex && outgoingId != null -> {
-                if (!msg.ok) return fail("Verification failed on the receiver. The file was not saved.")
-                runCatching { outgoingDescriptor?.close() }
-                outgoingId = null
-                doneBytes += prepared[msg.index].size
-                set { copy(verified = verified + 1, bytes = doneBytes) }
-                if (msg.index + 1 < prepared.size) sendFile(msg.index + 1)
-                else finish("Sent ${prepared.size} file(s)", success = true)
+            sending && msg is Msg.Result && starting && msg.index in prepared.indices -> {
+                if (!msg.ok) return fail("Verification failed on the receiver. That file was not saved.")
+                set { copy(verified = verified + 1) }
+                if (_state.value.verified == prepared.size) {
+                    finish("Sent ${prepared.size} file(s)", success = true)
+                }
             }
         }
     }
@@ -492,7 +593,12 @@ class TransferController(private val context: Context) {
         items[item.index] = item
         if (items.size < request.count) return
         if (items.values.sumOf { it.size } != request.totalBytes) return fail("The file list was inconsistent.")
-        set { copy(phase = Phase.Offered, incoming = items.toSortedMap().values.toList(), total = request.totalBytes) }
+        set {
+            copy(
+                phase = Phase.Offered, incoming = items.toSortedMap().values.toList(),
+                total = request.totalBytes, fileCount = request.count,
+            )
+        }
     }
 
     /** Runs once both the payload and its Sending message are in, whichever comes first. */
@@ -504,10 +610,10 @@ class TransferController(private val context: Context) {
         incomingIndex.remove(pid)
         arrived.remove(pid)
         val item = items.getValue(index)
-        set { copy(phase = Phase.Verifying) }
+        if (doneBytes >= _state.value.total) set { copy(phase = Phase.Verifying) }
         scope.launch {
             val ok = try {
-                store.verifyAndPublish(uri, item, sha)
+                saving.withLock { store.verifyAndPublish(uri, item, sha) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -516,8 +622,7 @@ class TransferController(private val context: Context) {
             }
             send(Msg.Result(index, ok))
             if (!ok) return@launch fail("A file failed verification or couldn't be saved. It was discarded.")
-            doneBytes += item.size
-            set { copy(verified = verified + 1, bytes = doneBytes) }
+            set { copy(verified = verified + 1) }
             if (_state.value.verified == items.size) {
                 finish("Saved ${items.size} file(s) to Downloads/AirLink", success = true)
             }

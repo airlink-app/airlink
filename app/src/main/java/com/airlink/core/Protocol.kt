@@ -96,14 +96,15 @@ object Protocol {
 }
 
 /** Versions up to 4 advertised "tag|name"; later ones add "~version" to the tag. */
-data class Advert(val tag: String, val version: Int, val name: String)
+data class Advert(val tag: String, val version: Int, val name: String, val pairedOnly: Boolean = false)
 
 fun parseAdvert(raw: String): Advert {
-    val head = raw.substringBefore('|', "")
+    val head = raw.substringBefore('|', "").split('~')
     return Advert(
-        head.substringBefore('~'),
-        head.substringAfter('~', "").toIntOrNull() ?: 4,
+        head[0],
+        head.getOrNull(1)?.toIntOrNull() ?: 4,
         raw.substringAfter('|').take(30),
+        head.getOrNull(2) == "p",
     )
 }
 
@@ -139,7 +140,7 @@ data class Digest(val size: Long, val sha256: String)
 /** Streams with a fixed buffer, hashing while optionally copying. Large files never sit in RAM. */
 fun copyAndHash(input: InputStream, output: OutputStream? = null, checkActive: () -> Unit = {}): Digest {
     val md = MessageDigest.getInstance("SHA-256")
-    val buffer = ByteArray(256 * 1024)
+    val buffer = ByteArray(1024 * 1024)
     var total = 0L
     while (true) {
         checkActive()
