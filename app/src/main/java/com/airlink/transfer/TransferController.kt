@@ -54,7 +54,7 @@ import kotlinx.coroutines.sync.withLock
 enum class Phase { Idle, Preparing, Discovering, Advertising, Connecting, Confirm, AwaitingApproval, Connected, Offered, Transferring, Verifying, Done }
 
 /** The one-off animations. Both phones start each one from the same message. */
-enum class FxKind(val millis: Long) { Link(900), Launch(520), Arrive(750), Accept(750), Decline(650) }
+enum class FxKind(val millis: Long) { Link(1700), Launch(1100), Arrive(1400), Accept(1400), Decline(1200) }
 
 class Fx(val kind: FxKind, val id: Long, val at: Long)
 
@@ -101,6 +101,8 @@ data class UiState(
     /** The sling is drawing back; [charge] runs from 0 to 1 as files are made ready. */
     val launching: Boolean = false,
     val charge: Float = 0f,
+    /** The other side has accepted, so cancelling now needs the long press. */
+    val committed: Boolean = false,
     /** What just happened, shown on the linked screen. */
     val notice: String = "",
 )
@@ -116,7 +118,7 @@ class TransferController(private val context: Context) {
         /** First version that understands tap pairing. */
         const val TAP_VERSION = 18
         /** The sling is shown at least this long, so it can be seen. */
-        const val CHARGE_MS = 900L
+        const val CHARGE_MS = 1700L
         /** First version that can continue an interrupted transfer. */
         const val RESUME_VERSION = 13
         /** First version with Turbo. */
@@ -529,9 +531,10 @@ class TransferController(private val context: Context) {
 
     private fun play(kind: FxKind) {
         when (kind) {
-            FxKind.Launch -> { haptics.detected(); sounds.launch() }
-            FxKind.Decline -> haptics.detected()
-            else -> { haptics.connected(); sounds.land() }
+            FxKind.Launch -> { haptics.release(); sounds.launch() }
+            FxKind.Arrive -> { haptics.arrive(); sounds.land() }
+            FxKind.Decline -> haptics.decline()
+            else -> { haptics.link(); sounds.land() }
         }
         set { copy(fx = Fx(kind, ++fxId, SystemClock.elapsedRealtime())) }
     }
@@ -729,6 +732,8 @@ class TransferController(private val context: Context) {
         accepted = true
         startTransfer()
         doneBytes = already
+        haptics.draw()
+        set { copy(launching = true, committed = true, charge = 1f) }
         scope.launch {
             val info = if (turboOn && _state.value.peerVersion >= TURBO_VERSION) {
                 turbo.host() ?: return@launch turboFailed(turbo.problem)
@@ -742,8 +747,17 @@ class TransferController(private val context: Context) {
                 turboReceive(info)
             }
             send(Msg.Accept)
-            play(FxKind.Accept)
+            delay(15_000)
+            releaseHeld() // never stay held if the sender's signal is missed
         }
+    }
+
+    /** Receiver: the first data is on its way, so the held light lands. */
+    private fun releaseHeld() {
+        if (!_state.value.launching || _state.value.sending) return
+        startTransfer()
+        set { copy(launching = false, bytes = doneBytes) }
+        play(FxKind.Arrive)
     }
 
     /** [reason] is null when the other phone is the one that failed. */
@@ -956,6 +970,7 @@ class TransferController(private val context: Context) {
 
     /** Forgets one transfer; the connection stays. */
     private fun clearTransfer() {
+        haptics.stop()
         descriptors.values.forEach { runCatching { it.close() } }
         descriptors.clear()
         outgoing.clear()
@@ -1046,6 +1061,7 @@ class TransferController(private val context: Context) {
         set {
             copy(
                 phase = Phase.Done, message = message, success = success, resumable = cutOff,
+                launching = false, committed = false,
                 elapsedMs = if (startedAt > 0) now - startedAt else 0,
             )
         }
@@ -1181,6 +1197,7 @@ class TransferController(private val context: Context) {
 
     private fun offerFiles() {
         set { copy(phase = Phase.Preparing, launching = true, charge = 0f, notice = "") }
+        haptics.draw()
         offering = scope.launch {
             val begun = SystemClock.elapsedRealtime()
             try {
@@ -1318,6 +1335,7 @@ class TransferController(private val context: Context) {
 
     private fun handle(msg: Msg) {
         val sending = _state.value.sending
+        if (accepted && (msg is Msg.Sending || msg is Msg.Hash)) releaseHeld()
         when {
             msg is Msg.Unknown -> Unit
             msg is Msg.Cancel && proceeded && !accepted && !starting &&
@@ -1375,12 +1393,17 @@ class TransferController(private val context: Context) {
             sending && msg is Msg.Accept && phase == Phase.AwaitingApproval && prepared.isNotEmpty() && !starting -> {
                 starting = true
                 rememberSend()
-                play(FxKind.Accept)
+                haptics.draw()
+                set { copy(launching = true, committed = true, charge = 1f) }
+                val held = SystemClock.elapsedRealtime()
                 scope.launch {
                     // Give the Wi-Fi upgrade a moment so the first file doesn't crawl over Bluetooth.
                     if (turboInfo == null) {
                         withTimeoutOrNull(12_000) { quality.first { it == BandwidthInfo.Quality.HIGH } }
                     }
+                    delay((CHARGE_MS - (SystemClock.elapsedRealtime() - held)).coerceAtLeast(0))
+                    play(FxKind.Launch)
+                    set { copy(launching = false) }
                     val info = turboInfo
                     if (info != null) {
                         turboSend(info)

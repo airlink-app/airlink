@@ -108,7 +108,7 @@ fun PanelScreen(
         BackHandler {
             when {
                 screen == Screen.Pairing || screen == Screen.Hidden -> controller.dismissPairing()
-                screen == Screen.Working -> onHide()
+                screen == Screen.Working || (screen == Screen.Launch && state.committed) -> onHide()
                 idle -> onClose()
                 else -> controller.cancel()
             }
@@ -227,10 +227,12 @@ private fun Launching(state: UiState, controller: TransferController, released: 
                 Spacer(Modifier.height(60.dp))
                 Avatar(state.peerName, state.peerAvatar, 96.dp)
                 Spacer(Modifier.height(14.dp))
-                Label("Sending to ${state.peerName}", 24.sp, FontWeight.Bold, align = TextAlign.Center)
-                Sub("${state.selected.size} file(s) · ${fileSize(state.total)}", align = TextAlign.Center)
+                Label((if (state.sending) "Sending to " else "Receiving from ") + state.peerName, 24.sp, FontWeight.Bold, align = TextAlign.Center)
+                val count = if (state.fileCount > 0) state.fileCount else state.selected.size
+                Sub("$count file(s) · ${fileSize(state.total)}", align = TextAlign.Center)
                 Spacer(Modifier.weight(1f))
-                Secondary("Cancel", onClick = controller::cancel)
+                if (state.committed) HoldButton("Hold to cancel", controller::cancel)
+                else Secondary("Cancel", onClick = controller::cancel)
             }
         }
     }

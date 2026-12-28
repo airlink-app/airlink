@@ -142,3 +142,7 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 
 ## 0.17.1
 - The catapult animations use the iridescent light waves: wind up, release, settle. Look not yet checked on a device.
+
+## 0.18.0
+- Slower, eased animations. Send and Accept draw the light back at once, hold while loading, then release.
+- Vibration patterns for draw, hold, release, link, arrival and decline. Not yet verified on devices.

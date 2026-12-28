@@ -62,18 +62,18 @@ internal fun TapPairing(state: UiState, paired: List<Person>, controller: Transf
 /** Waves of light drawn back like a catapult while the files are made ready. [FxKind.Launch] lets go. */
 @Composable
 internal fun Sling(charge: Float, released: Boolean) {
-    val pull by animateFloatAsState(0.35f + 0.65f * charge, tween(850, easing = FastOutSlowInEasing), label = "pull")
+    val pull by animateFloatAsState(0.35f + 0.65f * charge, tween(1300, easing = FastOutSlowInEasing), label = "pull")
     val drawIn = remember { Animatable(0f) }
-    LaunchedEffect(Unit) { drawIn.animateTo(1f, tween(800, easing = FastOutSlowInEasing)) }
+    LaunchedEffect(Unit) { drawIn.animateTo(1f, tween(1400, easing = FastOutSlowInEasing)) }
     val loop = rememberInfiniteTransition(label = "strain")
     val strain by loop.animateFloat(
-        -1f, 1f, infiniteRepeatable(tween(110, easing = LinearEasing), RepeatMode.Reverse), label = "strain",
+        -1f, 1f, infiniteRepeatable(tween(700, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "strain",
     )
     if (released) return
     Canvas(Modifier.fillMaxSize()) {
         val amount = pull * drawIn.value
         drawRect(Color(0xFF05060F).copy(alpha = 0.72f))
-        loaded(amount, strain * amount * 3.dp.toPx())
+        loaded(amount, strain * amount * 6.dp.toPx())
         edgeGlow(0.35f + 0.65f * amount)
     }
 }
@@ -95,14 +95,14 @@ internal fun FxLayer(kind: FxKind, millis: Long) {
         val p = t.value
         val top = Offset(size.width / 2, 0f)
         val fade = if (p < 0.7f) 1f else (1f - p) / 0.3f
-        drawRect(Color(0xFF05060F).copy(alpha = 0.72f * if (kind == FxKind.Launch) 1f else fade))
+        drawRect(Color(0xFF05060F).copy(alpha = 0.72f * fade))
         when (kind) {
             // The loaded waves snap upwards and leave through the top.
             FxKind.Launch -> {
-                val go = p * p * p
+                val go = p * p * (0.4f + 0.6f * p) // gathers speed without a jolt
                 val front = size.height * lerp(DRAWN, -0.45f, go)
                 // Bowed down when loaded, whipping over as it flies.
-                val curve = lerp(1.2f, -1.1f, (p * 1.6f).coerceAtMost(1f))
+                val curve = lerp(1.2f, -1.1f, smooth((p * 1.3f).coerceAtMost(1f)))
                 repeat(4) { i ->
                     wave(front + i * size.height * (0.055f + 0.16f * go), curve, 1f - i * 0.2f)
                 }
@@ -123,7 +123,7 @@ internal fun FxLayer(kind: FxKind, millis: Long) {
             FxKind.Link, FxKind.Accept -> {
                 if (p < WIND_UP) {
                     val w = p / WIND_UP
-                    val gather = 1f - (1f - w) * (1f - w)
+                    val gather = smooth(w)
                     repeat(3) { i ->
                         ripple(top, size.height * lerp(0.55f - i * 0.14f, 0.07f + i * 0.025f, gather), w)
                     }
@@ -140,7 +140,7 @@ internal fun FxLayer(kind: FxKind, millis: Long) {
             // Tugged once, then thrown back out of the top.
             FxKind.Decline -> {
                 val front = size.height * if (p < WIND_UP) {
-                    lerp(0.42f, 0.55f, p / WIND_UP)
+                    lerp(0.42f, 0.55f, smooth(p / WIND_UP))
                 } else {
                     val r = (p - WIND_UP) / (1f - WIND_UP)
                     lerp(0.55f, -0.35f, r * r * r)
@@ -157,12 +157,15 @@ private const val WIND_UP = 0.28f
 /** Very fast off the mark, then easing to a stop. */
 private fun releaseOut(t: Float): Float {
     val left = 1f - t
-    return 1f - left * left * left * left
+    return 1f - left * left * left
 }
+
+/** Eases in and out, so motion never starts or stops abruptly. */
+private fun smooth(t: Float): Float = t * t * (3f - 2f * t)
 
 /** Overshoots and settles, like a released band. */
 private fun springOut(t: Float): Float =
-    1f - kotlin.math.exp(-5.5f * t) * kotlin.math.cos(9.5f * t)
+    1f - kotlin.math.exp(-5f * t) * kotlin.math.cos(7f * t)
 
 /** The iridescent wave fronts, released together and each a beat behind the last. */
 private fun DrawScope.flung(origin: Offset, r: Float) {
