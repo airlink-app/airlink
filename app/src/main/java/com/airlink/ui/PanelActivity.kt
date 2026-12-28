@@ -50,6 +50,9 @@ class PanelActivity : ComponentActivity() {
     private var shared: List<Uri>? = null
     /** Opened by holding phones together: close again if that is abandoned. */
     private var openedByTap = false
+    private var pendingVisibility: Visibility? = null
+    private var needsWifi by mutableStateOf(false)
+    private var wifiAsked = false
 
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         granted = required().all { checkSelfPermission(it) == 0 }
@@ -63,7 +66,16 @@ class PanelActivity : ComponentActivity() {
 
     private val enableBluetooth = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         refreshRadios()
-        if (bluetoothOn) promptWifi()
+        val wanted = pendingVisibility
+        pendingVisibility = null
+        if (bluetoothOn) {
+            wanted?.let(::applyVisibility)
+        } else {
+            // Without Bluetooth AirLink can't be found, so it stays off.
+            controller.setVisibility(Visibility.Off)
+            toast("Bluetooth is needed to turn AirLink on.")
+            close()
+        }
     }
 
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -91,7 +103,9 @@ class PanelActivity : ComponentActivity() {
                 secondsLeft = secondsLeft,
                 onBluetooth = ::promptBluetooth,
                 onWifi = ::promptWifi,
-                onSend = { extend(); picker.launch(arrayOf("*/*")) },
+                onSend = { extend(); withWifi { picker.launch(arrayOf("*/*")) } },
+                onAccept = { extend(); withWifi { controller.acceptOffer() } },
+                needsWifi = needsWifi,
                 onReceive = { extend(); controller.receive() },
                 onClose = ::close,
                 onSendUpdate = ::sendApp,
@@ -132,7 +146,8 @@ class PanelActivity : ComponentActivity() {
     private fun watch() = lifecycleScope.launch {
         while (true) {
             refreshRadios()
-            val on = granted && bluetoothOn && wifiOn && locationOn()
+            needsWifi = shared != null
+            val on = granted && bluetoothOn && locationOn() && (!needsWifi || wifiOn)
             if (on && !ready) {
                 delay(1200) // the radios need a moment after switching on
                 ready = true
@@ -140,7 +155,14 @@ class PanelActivity : ComponentActivity() {
                 ready = false
             }
             val files = shared
-            val connected = controller.state.value.phase == Phase.Connected
+            // Once two phones are linked, ask for Wi-Fi so files can travel fast.
+            val phase = controller.state.value.phase
+            if (phase == Phase.Idle) wifiAsked = false
+            if ((phase == Phase.Connected || phase == Phase.Offered) && !wifiOn && !wifiAsked) {
+                wifiAsked = true
+                promptWifi()
+            }
+            val connected = phase == Phase.Connected
             if (ready && files != null && (!controller.busy || connected)) {
                 shared = null
                 controller.select(files)
@@ -164,8 +186,25 @@ class PanelActivity : ComponentActivity() {
         runCatching { TransferService.start(this) }
     }
 
+    /** Sending and accepting files require Wi-Fi: Bluetooth alone is far too slow. */
+    private fun withWifi(action: () -> Unit) {
+        refreshRadios()
+        if (wifiOn) return action()
+        toast("Turn on Wi-Fi for fast transfer, then tap again. No internet needed.")
+        promptWifi()
+    }
+
     private fun changeVisibility(value: Visibility) {
         extend()
+        refreshRadios()
+        if (value != Visibility.Off && !bluetoothOn) {
+            pendingVisibility = value
+            return promptBluetooth()
+        }
+        applyVisibility(value)
+    }
+
+    private fun applyVisibility(value: Visibility) {
         controller.setVisibility(value)
         if (value == Visibility.Off) return
         startStandby()
@@ -199,7 +238,8 @@ class PanelActivity : ComponentActivity() {
     // Android doesn't let apps switch radios silently, so ask with the system's one-tap prompts.
     private fun promptRadios() {
         refreshRadios()
-        if (!bluetoothOn) promptBluetooth() else promptWifi()
+        if (!bluetoothOn) promptBluetooth()
+        if (shared != null && bluetoothOn && !wifiOn) promptWifi()
         if (!locationOn()) startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
     }
 

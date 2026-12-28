@@ -2,6 +2,7 @@ package com.airlink.tile
 
 import android.annotation.SuppressLint
 import android.app.PendingIntent
+import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.os.Build
 import android.service.quicksettings.Tile
@@ -13,7 +14,10 @@ import com.airlink.ui.PanelActivity
 /** Quick settings button that opens AirLink on the Send / Receive screen. */
 class AirLinkTile : TileService() {
     override fun onStartListening() {
-        val visible = (application as AirLinkApp).controller.visibility.value != Visibility.Off
+        val bluetooth = runCatching {
+            getSystemService(BluetoothManager::class.java).adapter?.isEnabled == true
+        }.getOrDefault(false)
+        val visible = bluetooth && (application as AirLinkApp).controller.visibility.value != Visibility.Off
         qsTile?.apply { state = if (visible) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE; updateTile() }
     }
 

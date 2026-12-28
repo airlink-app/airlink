@@ -95,3 +95,7 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Searches as soon as another phone is around, and dials during the animation instead of after it.
 - The dialled phone plays the animation too. Failed attempts retry twice.
 - Slightly more sensitive detection, and a faster beacon (more battery). Needs 0.10.0 on both phones.
+
+## New in 0.11.0
+- Discovery and tap linking need only Bluetooth. Declining it leaves AirLink off.
+- Wi-Fi is asked for after linking, and is required to send or accept files. No internet needed.

@@ -60,6 +60,8 @@ fun PanelScreen(
     onClose: () -> Unit,
     onSendUpdate: () -> Unit,
     onVisibility: (Visibility) -> Unit,
+    onAccept: () -> Unit,
+    needsWifi: Boolean,
 ) {
     val state by controller.state.collectAsStateWithLifecycle()
     val me by controller.people.profile.collectAsStateWithLifecycle()
@@ -143,14 +145,14 @@ fun PanelScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         when (target) {
-                            Screen.Setup -> Setup(bluetoothOn, wifiOn, time, onBluetooth, onWifi, onClose)
+                            Screen.Setup -> Setup(bluetoothOn, wifiOn, needsWifi, time, onBluetooth, onWifi, onClose)
                             Screen.Choose -> Choose(me, time, visibility, onVisibility, onSend, onReceive, onClose)
                             Screen.Nearby -> Nearby(state, paired, controller)
                             Screen.Pairing -> Unit
                             Screen.Connected -> Connected(state, controller, onSend)
                             Screen.Visible -> Visible(state, me, controller)
                             Screen.Code -> Code(state, controller)
-                            Screen.Request -> Request(state, controller)
+                            Screen.Request -> Request(state, controller, onAccept)
                             Screen.Working -> Working(state, controller)
                             Screen.Done -> Done(state, controller, onClose, onSendUpdate)
                         }
@@ -163,7 +165,7 @@ fun PanelScreen(
 
 @Composable
 private fun Setup(
-    bluetoothOn: Boolean, wifiOn: Boolean, time: String,
+    bluetoothOn: Boolean, wifiOn: Boolean, needsWifi: Boolean, time: String,
     onBluetooth: () -> Unit, onWifi: () -> Unit, onClose: () -> Unit,
 ) {
     Header("Getting ready", "No internet or mobile data needed", time)
@@ -171,7 +173,7 @@ private fun Setup(
         Pill("Bluetooth", if (bluetoothOn) "On" else "Turn on", if (bluetoothOn) Green else Orange,
             if (bluetoothOn) null else onBluetooth)
     }
-    Appear(1) {
+    if (needsWifi) Appear(1) {
         Pill("Wi-Fi", if (wifiOn) "On" else "Turn on", if (wifiOn) Green else Orange, if (wifiOn) null else onWifi)
     }
     Appear(2) { Secondary("Turn off", onClick = onClose) }
@@ -316,6 +318,9 @@ private fun Connected(state: UiState, controller: TransferController, onSend: ()
     }
     Label("Connected", 15.sp, color = Green)
     Label(state.peerName, 26.sp, FontWeight.Bold, align = TextAlign.Center)
+    if (state.link.isNotEmpty() && !state.link.startsWith("Fast")) {
+        Sub("Slower link. If Wi-Fi was just turned on, tap Done and link again.", align = TextAlign.Center)
+    }
     Appear(0) { Primary("Send files", onClick = onSend) }
     Appear(1) { Secondary("Done", onClick = controller::cancel) }
 }
@@ -401,7 +406,7 @@ private fun Code(state: UiState, controller: TransferController) {
 }
 
 @Composable
-private fun Request(state: UiState, controller: TransferController) {
+private fun Request(state: UiState, controller: TransferController, onAccept: () -> Unit) {
     Appear(0) { Avatar(state.peerName, state.peerAvatar, 92.dp) }
     Label(state.peerName, 22.sp, FontWeight.Bold, align = TextAlign.Center)
     Sub("wants to send ${state.incoming.size} file(s) · ${fileSize(state.total)}", align = TextAlign.Center)
@@ -411,7 +416,7 @@ private fun Request(state: UiState, controller: TransferController) {
     if (state.incoming.size > 4) Sub("and ${state.incoming.size - 4} more")
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Secondary("Decline", Modifier.weight(1f), controller::rejectOffer)
-        Primary("Accept", Modifier.weight(1f), controller::acceptOffer)
+        Primary("Accept", Modifier.weight(1f), onAccept)
     }
 }
 

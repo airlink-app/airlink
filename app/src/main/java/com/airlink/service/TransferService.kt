@@ -70,8 +70,7 @@ class TransferService : Service() {
     }
 
     private fun radiosOn() = runCatching {
-        getSystemService(BluetoothManager::class.java).adapter?.isEnabled == true &&
-            applicationContext.getSystemService(WifiManager::class.java).isWifiEnabled
+        getSystemService(BluetoothManager::class.java).adapter?.isEnabled == true
     }.getOrDefault(false)
 
     /** Stops the CPU and Wi-Fi from dozing in the middle of a transfer. */
