@@ -32,6 +32,7 @@ fun SettingsScreen(
     val me by controller.people.profile.collectAsStateWithLifecycle()
     val paired by controller.people.paired.collectAsStateWithLifecycle()
     var minutes by remember { mutableStateOf(controller.people.onMinutes) }
+    var groupTest by remember { mutableStateOf(controller.people.groupTest) }
     AirLinkTheme(WhitePalette) {
         Column(
             Modifier.fillMaxSize().background(Color.White).safeDrawingPadding()
@@ -64,6 +65,16 @@ fun SettingsScreen(
                     Label("Stay on for", 16.sp, FontWeight.SemiBold)
                     Segments(minutes) { minutes = it; controller.people.onMinutes = it }
                     Sub("AirLink stops searching and hides itself after this.")
+                }
+            }
+            Appear(2) {
+                Card {
+                    Label("Group send · speed test", 16.sp, FontWeight.SemiBold)
+                    Pill("Connection mode", if (groupTest) "Group" else "Normal", if (groupTest) Green else null) {
+                        groupTest = !groupTest
+                        controller.setGroupTest(groupTest)
+                    }
+                    Sub("Set both phones the same, then link again. The result of each send shows the speed.")
                 }
             }
             Appear(2) {

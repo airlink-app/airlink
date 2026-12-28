@@ -135,7 +135,9 @@ class TransferController(private val context: Context) {
 
     private val client = Nearby.getConnectionsClient(context)
     private val store = FileStore(context)
-    private val strategy = Strategy.P2P_POINT_TO_POINT
+    /** Both phones must use the same one, or they may not find each other. */
+    private val strategy
+        get() = if (people.groupTest) Strategy.P2P_STAR else Strategy.P2P_POINT_TO_POINT
     private val serviceId = "com.airlink.transfer.v1"
     val identity = Identity()
     val people = People(context)
@@ -243,6 +245,12 @@ class TransferController(private val context: Context) {
     /** Turbo needs the Wi-Fi radio to itself, so Nearby must leave it alone. */
     private val connectionType
         get() = if (turboOn) ConnectionType.NON_DISRUPTIVE else ConnectionType.DISRUPTIVE
+
+    /** Drops any link and starts looking again in the chosen mode. */
+    fun setGroupTest(on: Boolean) {
+        people.groupTest = on
+        reset()
+    }
 
     private val _turbo = MutableStateFlow(people.turbo)
     val turboChoice = _turbo.asStateFlow()
@@ -1038,7 +1046,8 @@ class TransferController(private val context: Context) {
         val seconds = (SystemClock.elapsedRealtime() - last.startedAt) / 1000
         val speed = last.speed?.average?.takeIf { it > 0 }
             ?.let { " · ${Formatter.formatFileSize(context, it.toLong())}/s" }.orEmpty()
-        return "$what · %d:%02d".format(seconds / 60, seconds % 60) + speed
+        val mode = if (people.groupTest) "Group mode" else "Normal mode"
+        return "$what · %d:%02d".format(seconds / 60, seconds % 60) + speed + " · $mode"
     }
 
     /** Ends the session but keeps the result on screen. Disconnect is delayed so the last message is delivered. */

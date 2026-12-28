@@ -151,3 +151,7 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Vibration no longer repeats while waiting.
 - Phones still together relink after a short pause; no need to pull them apart. Faster detection.
 - Screen shows where to hold the phones (tops together).
+
+## 0.19.0: group send, step 1
+- Temporary switch in the app: Normal (point to point) or Group (star) connection mode, to compare speed.
+- Group sending itself is not built yet.

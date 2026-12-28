@@ -81,6 +81,11 @@ class People(private val context: Context) {
         get() = prefs.getBoolean("turbo", false)
         set(value) = prefs.edit().putBoolean("turbo", value).apply()
 
+    /** Speed test: connect with the one-to-many mode that group send needs. */
+    var groupTest: Boolean
+        get() = prefs.getBoolean("groupTest", false)
+        set(value) = prefs.edit().putBoolean("groupTest", value).apply()
+
     fun rename(name: String) {
         val clean = name.replace("|", "").take(30)
         _profile.value = Person("me", clean, _profile.value.avatar)
