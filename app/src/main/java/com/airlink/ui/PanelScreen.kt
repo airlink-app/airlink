@@ -469,8 +469,8 @@ private fun Working(state: UiState, controller: TransferController, onHide: () -
     val fast = state.link.startsWith("Fast")
     Header(
         title, state.peerName,
-        if (state.link.isEmpty()) null else if (fast) "FAST" else "SLOWER",
-        if (fast) Color(0xFF248A3D) else Orange,
+        if (state.turbo) "TURBO" else if (state.link.isEmpty()) null else if (fast) "FAST" else "SLOWER",
+        if (state.turbo) Blue else if (fast) Color(0xFF248A3D) else Orange,
     )
     if (state.phase == Phase.Connecting || state.phase == Phase.AwaitingApproval) {
         Phones(searching = false)

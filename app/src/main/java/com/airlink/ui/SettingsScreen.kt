@@ -32,6 +32,7 @@ fun SettingsScreen(
     val me by controller.people.profile.collectAsStateWithLifecycle()
     val paired by controller.people.paired.collectAsStateWithLifecycle()
     var minutes by remember { mutableStateOf(controller.people.onMinutes) }
+    var turbo by remember { mutableStateOf(controller.people.turbo) }
     AirLinkTheme(WhitePalette) {
         Column(
             Modifier.fillMaxSize().background(Color.White).safeDrawingPadding()
@@ -64,6 +65,16 @@ fun SettingsScreen(
                     Label("Stay on for", 16.sp, FontWeight.SemiBold)
                     Segments(minutes) { minutes = it; controller.people.onMinutes = it }
                     Sub("AirLink stops searching and hides itself after this.")
+                }
+            }
+            Appear(2) {
+                Card {
+                    Label("Turbo mode · experimental", 16.sp, FontWeight.SemiBold)
+                    Pill("Direct Wi-Fi for files", if (turbo) "On" else "Off", if (turbo) Green else null) {
+                        turbo = !turbo
+                        controller.setTurbo(turbo)
+                    }
+                    Sub("Turn on for both phones, then link them again. Compare the speed with it off.")
                 }
             }
             Appear(2) {

@@ -13,6 +13,9 @@ import com.airlink.proximity.Haptics
 import com.airlink.core.Msg
 import com.airlink.core.Protocol
 import com.airlink.core.ResumeStore
+import com.airlink.core.TurboStream
+import com.airlink.turbo.TurboInfo
+import com.airlink.turbo.TurboLink
 import com.airlink.core.Speed
 import com.airlink.core.SpeedMeter
 import com.airlink.core.deviceId
@@ -30,8 +33,13 @@ import com.airlink.service.TransferService
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.*
 import kotlinx.coroutines.*
+import java.io.BufferedInputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -76,6 +84,8 @@ data class UiState(
     val resumed: Long = 0,
     /** The transfer was cut off and can be continued. */
     val resumable: Boolean = false,
+    /** File data is going over AirLink's own Wi-Fi Direct link. */
+    val turbo: Boolean = false,
 )
 
 /**
@@ -91,6 +101,8 @@ class TransferController(private val context: Context) {
         const val TAP_MS = TAP_DURATION_MS
         /** First version that can continue an interrupted transfer. */
         const val RESUME_VERSION = 13
+        /** First version with Turbo. */
+        const val TURBO_VERSION = 14
         /** Smaller files are simply sent again. */
         const val STREAM_MIN = 20L * 1024 * 1024
     }
@@ -181,6 +193,24 @@ class TransferController(private val context: Context) {
     /** Receiver: files saved in an earlier attempt, with the hash they must still match. */
     private val alreadySaved = mutableMapOf<Int, String>()
     private val reading = mutableMapOf<Long, InputStream>()
+    private val turbo = TurboLink(context)
+    /** Set after Turbo fails, so the retry goes the normal way. */
+    private var turboBlocked = false
+    private var turboInfo: TurboInfo? = null
+    private val turboArrived = mutableSetOf<Int>()
+    private val turboBytes = AtomicLong()
+
+    private val turboOn get() = people.turbo && !turboBlocked
+
+    /** Turbo needs the Wi-Fi radio to itself, so Nearby must leave it alone. */
+    private val connectionType
+        get() = if (turboOn) ConnectionType.NON_DISRUPTIVE else ConnectionType.DISRUPTIVE
+
+    fun setTurbo(on: Boolean) {
+        people.turbo = on
+        turboBlocked = false
+        disarm()
+    }
     private var dialedAt = 0L
 
     init {
@@ -321,7 +351,7 @@ class TransferController(private val context: Context) {
         val name = "${identity.id.take(8)}~$version~t|${people.profile.value.name}"
         client.requestConnection(
             name, peer.id, lifecycle,
-            ConnectionOptions.Builder().setConnectionType(ConnectionType.DISRUPTIVE).build(),
+            ConnectionOptions.Builder().setConnectionType(connectionType).build(),
         ).addOnFailureListener {
             // If the other phone's call already came through, keep that one.
             if (phase == Phase.Connecting && token.isEmpty() && !retryTap()) {
@@ -416,7 +446,7 @@ class TransferController(private val context: Context) {
         reset()
         set { copy(phase = Phase.Advertising, sending = false) }
         client.startAdvertising(advertisedName(), serviceId, lifecycle, AdvertisingOptions.Builder()
-            .setStrategy(strategy).setConnectionType(ConnectionType.DISRUPTIVE).build())
+            .setStrategy(strategy).setConnectionType(connectionType).build())
             .addOnFailureListener { set { copy(message = "Check Bluetooth, Wi-Fi and permissions, then try again.") } }
     }
 
@@ -438,7 +468,7 @@ class TransferController(private val context: Context) {
         armedPairedOnly = _visibility.value == Visibility.Paired && !AirLinkApp.panelVisible
         client.startAdvertising(
             advertisedName(), serviceId, lifecycle,
-            AdvertisingOptions.Builder().setStrategy(strategy).setConnectionType(ConnectionType.DISRUPTIVE).build(),
+            AdvertisingOptions.Builder().setStrategy(strategy).setConnectionType(connectionType).build(),
         ).addOnFailureListener {
             armed = false
             Log.w("AirLink", "Couldn't become discoverable", it)
@@ -459,7 +489,7 @@ class TransferController(private val context: Context) {
         client.stopDiscovery()
         client.requestConnection(
             advertisedName(), peer.id, lifecycle,
-            ConnectionOptions.Builder().setConnectionType(ConnectionType.DISRUPTIVE).build(),
+            ConnectionOptions.Builder().setConnectionType(connectionType).build(),
         )
             .addOnFailureListener { fail("Couldn't connect. Try again.", it) }
     }
@@ -509,9 +539,114 @@ class TransferController(private val context: Context) {
         }
         accepted = true
         startTransfer()
-        offsets.forEach { (index, offset) -> send(Msg.Resume(index, offset)) }
         doneBytes = already
-        send(Msg.Accept)
+        scope.launch {
+            val info = if (turboOn && _state.value.peerVersion >= TURBO_VERSION) {
+                turbo.host() ?: return@launch turboFailed()
+            } else {
+                null
+            }
+            offsets.forEach { (index, offset) -> send(Msg.Resume(index, offset)) }
+            if (info != null) {
+                set { copy(turbo = true) }
+                send(Msg.Turbo(info.network, info.passphrase, info.port, info.token))
+                turboReceive(info)
+            }
+            send(Msg.Accept)
+        }
+    }
+
+    private fun turboFailed(tellPeer: Boolean = true) {
+        turboBlocked = true
+        if (tellPeer) send(Msg.TurboFailed)
+        finish("Turbo couldn't run on these phones. Tap Resume to send the normal way.", resumable = true)
+    }
+
+    /** Copies the byte counter kept by the socket thread onto the screen. */
+    private fun turboProgress() = scope.launch {
+        val base = doneBytes
+        turboBytes.set(0)
+        while (true) {
+            doneBytes = base + turboBytes.get()
+            progress()
+            delay(200)
+        }
+    }
+
+    private fun turboReceive(info: TurboInfo) = scope.launch {
+        val ticker = turboProgress()
+        try {
+            val socket = turbo.accept()
+            val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 64 * 1024))
+            withContext(Dispatchers.IO) { TurboStream.authenticate(input, info.token) }
+            while (true) {
+                val (index, offset) = withContext(Dispatchers.IO) { TurboStream.next(input) } ?: break
+                val item = items[index] ?: throw IOException("Unexpected file")
+                val key = resumeKey(index)
+                withContext(Dispatchers.IO) {
+                    if (offset == 0L) resumeStore.partial(key).delete()
+                    if (resumeStore.partial(key).length() != offset) throw IOException("Resume point differs")
+                    var last = offset
+                    resumeStore.append(input, key, item.size) {
+                        ensureActive()
+                        val now = resumeStore.partial(key).length()
+                        turboBytes.addAndGet(now - last)
+                        last = now
+                    }
+                    turboBytes.addAndGet(item.size - last)
+                }
+                turboArrived += index
+                publishTurbo(index)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("AirLink", "Turbo receive failed", e)
+            turboFailed()
+        } finally {
+            ticker.cancel()
+        }
+    }
+
+    private fun turboSend(info: TurboInfo) = scope.launch {
+        set { copy(turbo = true) }
+        val socket = turbo.join(info) ?: return@launch turboFailed()
+        startTransfer()
+        doneBytes = offsets.values.sum()
+        set { copy(bytes = doneBytes, resumed = doneBytes) }
+        val ticker = turboProgress()
+        try {
+            withContext(Dispatchers.IO) {
+                val out = DataOutputStream(socket.getOutputStream())
+                TurboStream.open(out, info.token)
+                prepared.forEachIndexed { index, file ->
+                    val offset = offsets[index] ?: 0L
+                    if (offset < file.size || file.size == 0L) {
+                        ParcelFileDescriptor.AutoCloseInputStream(store.openForSend(file)).use { data ->
+                            data.channel.position(offset)
+                            TurboStream.writeFile(
+                                out, index, offset, file.size, data,
+                                { turboBytes.addAndGet(it.toLong()) },
+                            ) { ensureActive() }
+                        }
+                    }
+                    val sha = store.hash(file)
+                    withContext(Dispatchers.Main) { send(Msg.Hash(index, sha)) }
+                }
+                TurboStream.finish(out)
+            }
+            ticker.cancel()
+            doneBytes = _state.value.total
+            progress(force = true)
+            set { copy(phase = Phase.Verifying) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("AirLink", "Turbo send failed", e)
+            turboFailed()
+        } finally {
+            ticker.cancel()
+        }
     }
 
     private val canResume get() = _state.value.peerVersion >= RESUME_VERSION
@@ -607,6 +742,9 @@ class TransferController(private val context: Context) {
         // Closing unblocks the readers; what they already wrote stays for next time.
         reading.values.forEach { runCatching { it.close() } }
         reading.clear()
+        turbo.close()
+        turboInfo = null
+        turboArrived.clear()
         offsets.clear()
         alreadySaved.clear()
         incomingFiles.values.forEach { p -> p.asFile()?.asUri()?.let(store::discard) }
@@ -632,7 +770,7 @@ class TransferController(private val context: Context) {
     }
 
     /** Ends the session but keeps the result on screen. Disconnect is delayed so the last message is delivered. */
-    private fun finish(message: String, success: Boolean = false) {
+    private fun finish(message: String, success: Boolean = false, resumable: Boolean = false) {
         if (phase == Phase.Done) return
         val id = endpoint
         scope.cancel()
@@ -641,7 +779,8 @@ class TransferController(private val context: Context) {
         client.stopAdvertising()
         armed = false
         searching = false
-        val cutOff = !success && (phase == Phase.Transferring || phase == Phase.Verifying)
+        val cutOff = resumable || (!success && (phase == Phase.Transferring || phase == Phase.Verifying))
+        if (success) turboBlocked = false
         release()
         val now = SystemClock.elapsedRealtime()
         set {
@@ -945,19 +1084,30 @@ class TransferController(private val context: Context) {
                 starting = true
                 scope.launch {
                     // Give the Wi-Fi upgrade a moment so the first file doesn't crawl over Bluetooth.
-                    withTimeoutOrNull(12_000) { quality.first { it == BandwidthInfo.Quality.HIGH } }
-                    startTransfer()
-                    doneBytes = offsets.values.sum()
-                    set { copy(bytes = doneBytes, resumed = doneBytes) }
-                    sendQueued()
+                    if (turboInfo == null) {
+                        withTimeoutOrNull(12_000) { quality.first { it == BandwidthInfo.Quality.HIGH } }
+                    }
+                    val info = turboInfo
+                    if (info != null) {
+                        turboSend(info)
+                    } else {
+                        startTransfer()
+                        doneBytes = offsets.values.sum()
+                        set { copy(bytes = doneBytes, resumed = doneBytes) }
+                        sendQueued()
+                    }
                 }
             }
             sending && msg is Msg.Resume && !starting && msg.index in prepared.indices &&
                 msg.offset <= prepared[msg.index].size -> offsets[msg.index] = msg.offset
+            sending && msg is Msg.Turbo && !starting && _state.value.peerVersion >= TURBO_VERSION ->
+                turboInfo = TurboInfo(msg.network, msg.passphrase, msg.port, msg.token)
+            msg is Msg.TurboFailed && proceeded -> turboFailed(tellPeer = false)
             !sending && msg is Msg.Hash && accepted && msg.index in alreadySaved -> confirmSaved(msg.index, msg.sha256)
             !sending && msg is Msg.Hash && accepted && msg.index in items -> {
                 hashes[msg.index] = msg.sha256
                 incomingIndex.filterValues { it == msg.index }.keys.toList().forEach(::verify)
+                publishTurbo(msg.index)
             }
             sending && msg is Msg.Reject -> finish("The receiver declined, or doesn't have enough space.")
             sending && msg is Msg.Result && starting && msg.index in prepared.indices -> {
@@ -1041,6 +1191,19 @@ class TransferController(private val context: Context) {
         incomingIndex.remove(pid)
         arrived.remove(pid)
         reading.remove(pid)
+        publish(index, uri, partial, sha, key)
+    }
+
+    private fun publishTurbo(index: Int) {
+        if (index !in turboArrived) return
+        val sha = hashes[index] ?: return
+        turboArrived -= index
+        val key = resumeKey(index)
+        val partial = resumeStore.partial(key)
+        publish(index, Uri.fromFile(partial), partial, sha, key)
+    }
+
+    private fun publish(index: Int, uri: Uri, partial: File?, sha: String, key: String) {
         val item = items.getValue(index)
         if (doneBytes >= _state.value.total) set { copy(phase = Phase.Verifying) }
         scope.launch {

@@ -28,6 +28,8 @@ sealed interface Msg {
     data object Tap : Msg
     /** The receiver already has the first [offset] bytes of file [index]. */
     data class Resume(val index: Int, val offset: Long) : Msg
+    class Turbo(val network: String, val passphrase: String, val port: Int, val token: ByteArray) : Msg
+    data object TurboFailed : Msg
     /** A message type added by a newer version. Ignored so versions stay compatible. */
     data object Unknown : Msg
 }
@@ -69,6 +71,11 @@ object Protocol {
                 Msg.Confirm -> o.writeByte(10)
                 Msg.Tap -> o.writeByte(12)
                 is Msg.Resume -> { o.writeByte(13); o.writeInt(msg.index); o.writeLong(msg.offset) }
+                is Msg.Turbo -> {
+                    o.writeByte(14); o.writeUTF(msg.network); o.writeUTF(msg.passphrase)
+                    o.writeInt(msg.port); o.writeBlock(msg.token)
+                }
+                Msg.TurboFailed -> o.writeByte(15)
                 Msg.Unknown -> o.writeByte(127)
                 is Msg.Hash -> { o.writeByte(11); o.writeInt(msg.index); o.writeUTF(msg.sha256) }
             }
@@ -96,6 +103,11 @@ object Protocol {
             12 -> Msg.Tap
             13 -> Msg.Resume(i.readInt(), i.readLong()).also { require(it.index in 0 until MAX_FILES && it.offset >= 0) }
             11 -> Msg.Hash(i.readInt(), i.readUTF()).also { require(SHA.matches(it.sha256)) }
+            14 -> Msg.Turbo(i.readUTF(), i.readUTF(), i.readInt(), i.readBlock(TurboStream.TOKEN_SIZE)).also {
+                require(it.network.startsWith("DIRECT-") && it.network.length <= 32)
+                require(it.passphrase.length in 8..63 && it.port in 1..65535 && it.token.size == TurboStream.TOKEN_SIZE)
+            }
+            15 -> Msg.TurboFailed
             else -> Msg.Unknown
         }
         require(msg == Msg.Unknown || i.read() == -1)

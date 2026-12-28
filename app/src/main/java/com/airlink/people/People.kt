@@ -77,6 +77,10 @@ class People(private val context: Context) {
         ShareTargets.publish(context, _paired.value)
     }
 
+    var turbo: Boolean
+        get() = prefs.getBoolean("turbo", false)
+        set(value) = prefs.edit().putBoolean("turbo", value).apply()
+
     fun rename(name: String) {
         val clean = name.replace("|", "").take(30)
         _profile.value = Person("me", clean, _profile.value.avatar)

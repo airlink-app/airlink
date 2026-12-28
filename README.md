@@ -110,3 +110,9 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
   Smaller files already saved are not sent again. Every file is still SHA-256 checked before saving.
 - Needs 0.13.0 on both phones. Partial data is kept for 24 hours.
 - Stream throughput has not been compared with the previous file payloads.
+
+## New in 0.14.0: Turbo mode (experimental, off by default)
+- File data goes over a Wi-Fi Direct group made by the receiver (5 GHz if possible); control stays on Nearby.
+- Needs 0.14.0 and Turbo on for both phones. If it fails, Resume sends the normal way.
+- Adds the INTERNET permission, which Android requires for local sockets.
+- Not yet tested on devices or benchmarked.
