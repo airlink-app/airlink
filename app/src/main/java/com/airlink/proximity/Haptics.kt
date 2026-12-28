@@ -15,7 +15,7 @@ class Haptics(context: Context) {
     @Suppress("DEPRECATION")
     private val vibrator = context.getSystemService(Vibrator::class.java)
     private val fine get() = vibrator?.hasAmplitudeControl() == true
-    private var holding = false
+    private var playingUntil = 0L
 
     fun tick() = pulse(20, 90)
 
@@ -24,25 +24,22 @@ class Haptics(context: Context) {
     /** Two firm pulses. */
     fun connected() = pattern(longArrayOf(0, 50, 90, 80), intArrayOf(0, 190, 0, 255))
 
-    /** Tension building while the light is drawn back, then a heartbeat for as long as it is held. */
+    /** Tension building while the light is drawn back. Plays once, with the animation, then stops. */
     fun draw() {
         if (fine) {
             pattern(
-                longArrayOf(0, 40, 190, 45, 170, 50, 150, 55, 130, 60, 110, 70, 330),
-                intArrayOf(0, 60, 0, 85, 0, 110, 0, 140, 0, 170, 0, 200, 0),
-                repeat = 11,
+                longArrayOf(0, 40, 190, 45, 170, 50, 150, 55, 130, 60, 110, 70),
+                intArrayOf(0, 60, 0, 85, 0, 110, 0, 140, 0, 170, 0, 200),
             )
         } else {
-            pattern(longArrayOf(0, 25, 220, 25, 190, 30, 160, 30, 130, 35, 450), null, repeat = 9)
+            pattern(longArrayOf(0, 25, 220, 25, 190, 30, 160, 30, 130, 35), null)
         }
-        holding = true
     }
 
-    /** Ends the held pattern, if one is running. */
+    /** Ends whatever is still playing. */
     fun stop() {
-        if (!holding) return
-        holding = false
-        runCatching { vibrator?.cancel() }
+        if (System.currentTimeMillis() < playingUntil) runCatching { vibrator?.cancel() }
+        playingUntil = 0
     }
 
     /** The snap of letting go, fading away. */
@@ -67,13 +64,13 @@ class Haptics(context: Context) {
 
     private fun pulse(ms: Long, strength: Int) = pattern(longArrayOf(0, ms), intArrayOf(0, strength))
 
-    private fun pattern(timings: LongArray, strengths: IntArray?, repeat: Int = -1) {
-        holding = false
+    private fun pattern(timings: LongArray, strengths: IntArray?) {
+        playingUntil = System.currentTimeMillis() + timings.sum()
         runCatching {
             val effect = if (strengths != null) {
-                VibrationEffect.createWaveform(timings, strengths, repeat)
+                VibrationEffect.createWaveform(timings, strengths, -1)
             } else {
-                VibrationEffect.createWaveform(timings, repeat)
+                VibrationEffect.createWaveform(timings, -1)
             }
             // Marked as media, so turning off keyboard or touch vibration doesn't silence it.
             if (Build.VERSION.SDK_INT >= 33) {

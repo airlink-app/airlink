@@ -146,3 +146,8 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 ## 0.18.0
 - Slower, eased animations. Send and Accept draw the light back at once, hold while loading, then release.
 - Vibration patterns for draw, hold, release, link, arrival and decline. Not yet verified on devices.
+
+## 0.18.1
+- Vibration no longer repeats while waiting.
+- Phones still together relink after a short pause; no need to pull them apart. Faster detection.
+- Screen shows where to hold the phones (tops together).

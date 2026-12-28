@@ -119,6 +119,8 @@ class TransferController(private val context: Context) {
         const val TAP_VERSION = 18
         /** The sling is shown at least this long, so it can be seen. */
         const val CHARGE_MS = 1700L
+        /** After unlinking or cancelling, phones still together wait this long before relinking. */
+        const val RELINK_PAUSE_MS = 2500L
         /** First version that can continue an interrupted transfer. */
         const val RESUME_VERSION = 13
         /** First version with Turbo. */
@@ -205,7 +207,7 @@ class TransferController(private val context: Context) {
     private var armedPairedOnly = false
     private var lastAttempt = 0L
     private var skipTag: String? = null
-    private var skipSeenAt = 0L
+    private var skipUntil = 0L
     private var aborting = false
     private var preparingLink = false
     private var burstStarted = false
@@ -360,7 +362,7 @@ class TransferController(private val context: Context) {
                     searching = false
                     _nearest.value = null
                 }
-                delay(if (open || _visibility.value != Visibility.Off) 200 else 1000)
+                delay(if (open || _visibility.value != Visibility.Off) 100 else 1000)
             }
         }
     }
@@ -398,10 +400,7 @@ class TransferController(private val context: Context) {
     /** Phones close together: connect without showing anything yet. */
     private fun watchForTap(close: String?, open: Boolean) {
         val now = SystemClock.elapsedRealtime()
-        skipTag?.let {
-            if (close == it) skipSeenAt = maxOf(skipSeenAt, now)
-            if (now - skipSeenAt > 1500) skipTag = null
-        }
+        if (now >= skipUntil) skipTag = null
         if (close == null || close == skipTag) {
             approachTag = null
             return
@@ -412,12 +411,12 @@ class TransferController(private val context: Context) {
         if (approachTag != close) {
             approachTag = close
             approachAt = now
-            jitter = (0L..300L).random() // so two failed attempts don't collide again
+            jitter = (0L..150L).random() // so two failed attempts don't collide again
         }
         val found = _state.value.peers.firstOrNull { it.tag == close } ?: return
         if (found.version < TAP_VERSION) return
         // One side calls first; the other only if nothing arrives.
-        val wait = if (identity.id.take(8) < close) 0L else 1500L
+        val wait = if (identity.id.take(8) < close) 0L else 900L
         if (now - approachAt >= wait + jitter) tapConnect(found)
     }
 
@@ -541,7 +540,7 @@ class TransferController(private val context: Context) {
 
     private fun skip(tag: String) {
         skipTag = tag
-        skipSeenAt = SystemClock.elapsedRealtime()
+        skipUntil = SystemClock.elapsedRealtime() + RELINK_PAUSE_MS
     }
 
     /** "Not now": stops on both phones. */
@@ -906,7 +905,7 @@ class TransferController(private val context: Context) {
             scope.launch {
                 delay(300)
                 reset()
-                skipSeenAt = SystemClock.elapsedRealtime() + 3000
+                skipUntil = SystemClock.elapsedRealtime() + RELINK_PAUSE_MS
             }
             return
         }
@@ -1053,7 +1052,7 @@ class TransferController(private val context: Context) {
         armed = false
         searching = false
         finishedAt = SystemClock.elapsedRealtime()
-        skipSeenAt = finishedAt + 3000 // the other phone's beacon takes a moment to return
+        skipUntil = finishedAt + RELINK_PAUSE_MS
         val cutOff = resumable || (!success && (phase == Phase.Transferring || phase == Phase.Verifying))
         if (success) turboBlocked = false
         release()

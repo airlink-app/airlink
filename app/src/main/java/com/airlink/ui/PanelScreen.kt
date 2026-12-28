@@ -196,7 +196,7 @@ fun PanelScreen(
                     ) {
                         when (target) {
                             Screen.Setup -> Setup(bluetoothOn, wifiOn, needsWifi, time, onBluetooth, onWifi, onClose)
-                            Screen.Choose -> Choose(me, time, visibility, onVisibility, onSend, onReceive, onClose)
+                            Screen.Choose -> Choose(me, time, visibility, state.linking, onVisibility, onSend, onReceive, onClose)
                             Screen.Nearby -> Nearby(state, paired, controller)
                             Screen.Pairing, Screen.Hidden, Screen.Launch -> Unit
                             Screen.Connected -> Connected(state, controller, onSend, onResumePending, onSendUpdate)
@@ -256,11 +256,17 @@ private fun Setup(
 
 @Composable
 private fun Choose(
-    me: Person, time: String, visibility: Visibility, onVisibility: (Visibility) -> Unit,
+    me: Person, time: String, visibility: Visibility, linking: Boolean, onVisibility: (Visibility) -> Unit,
     onSend: () -> Unit, onReceive: () -> Unit, onClose: () -> Unit,
 ) {
     Header(me.name, "Ready to share", "ON $time", Color(0xFF248A3D))
-    Sub("Hold the top of your phone near another to pair", align = TextAlign.Center)
+    Card {
+        Phones(searching = !linking)
+        Label(
+            if (linking) "Phone found. Linking… keep them together" else "Touch the tops of the two phones together",
+            15.sp, FontWeight.Bold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center,
+        )
+    }
     Appear(0) {
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Action("Send", "Photos and files", up = true, Modifier.weight(1f), onSend)
@@ -363,7 +369,7 @@ private fun Nearby(state: UiState, paired: List<Person>, controller: TransferCon
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Phones(searching = true)
-                Label("Bring devices close together", 17.sp, FontWeight.Bold, align = TextAlign.Center)
+                Label("Touch the tops of the phones together", 17.sp, FontWeight.Bold, align = TextAlign.Center)
                 Sub(
                     if (state.peers.isEmpty()) "Looking for nearby devices… On the other phone, tap Receive."
                     else "Or choose a device below",
@@ -420,7 +426,7 @@ private fun Connected(
     }
 }
 
-/** Two phones drifting together with a glow where they meet. */
+/** Two phones meeting top edge to top edge, with a glow where they touch. */
 @Composable
 private fun Phones(searching: Boolean) {
     val t by rememberInfiniteTransition(label = "phones").animateFloat(
@@ -429,24 +435,31 @@ private fun Phones(searching: Boolean) {
         label = "approach",
     )
     Canvas(Modifier.fillMaxWidth().height(150.dp)) {
-        val w = 62.dp.toPx()
-        val h = 122.dp.toPx()
-        val gap = 8.dp.toPx() + (1f - t) * 46.dp.toPx()
-        val top = (size.height - h) / 2
-        val centre = size.width / 2
-        val glow = 30.dp.toPx() + t * 34.dp.toPx()
+        val w = 58.dp.toPx()
+        val h = 68.dp.toPx()
+        val gap = 2.dp.toPx() + (1f - t) * 14.dp.toPx()
+        val middle = size.height / 2
+        val left = (size.width - w) / 2
+        val glow = 30.dp.toPx() + t * 30.dp.toPx()
         drawCircle(
             Brush.radialGradient(
                 listOf(Color(0xFF64D2FF).copy(alpha = 0.2f + 0.6f * t), Color.Transparent),
-                Offset(centre, size.height / 2), glow,
+                Offset(size.width / 2, middle), glow,
             ),
-            glow, Offset(centre, size.height / 2),
+            glow, Offset(size.width / 2, middle),
         )
-        listOf(centre - gap / 2 - w, centre + gap / 2).forEach { x ->
-            val corner = CornerRadius(16.dp.toPx())
-            drawRoundRect(Color.White.copy(alpha = 0.16f), Offset(x, top), Size(w, h), corner)
-            drawRoundRect(Color.White.copy(alpha = 0.75f), Offset(x, top), Size(w, h), corner, Stroke(1.5.dp.toPx()))
-        }
+        val corner = CornerRadius(15.dp.toPx())
+        val notch = Size(20.dp.toPx(), 5.dp.toPx())
+        // The upper phone is upside down, so both heads meet in the middle.
+        listOf(middle - gap / 2 - h to middle - gap / 2 - 11.dp.toPx(), middle + gap / 2 to middle + gap / 2 + 6.dp.toPx())
+            .forEach { (top, notchTop) ->
+                drawRoundRect(Color.White.copy(alpha = 0.16f), Offset(left, top), Size(w, h), corner)
+                drawRoundRect(Color.White.copy(alpha = 0.75f), Offset(left, top), Size(w, h), corner, Stroke(1.5.dp.toPx()))
+                drawRoundRect(
+                    Color.White.copy(alpha = 0.85f), Offset((size.width - notch.width) / 2, notchTop), notch,
+                    CornerRadius(notch.height / 2),
+                )
+            }
     }
 }
 
@@ -477,7 +490,7 @@ private fun Visible(state: UiState, me: Person, controller: TransferController) 
         if (failed) state.message else "Nearby phones see you as ${me.name}",
     )
     Radar { Avatar(me.name, me.avatar, 96.dp) }
-    if (!failed) Label("Bring devices close together", 17.sp, FontWeight.Bold, align = TextAlign.Center)
+    if (!failed) Label("Touch the tops of the phones together", 17.sp, FontWeight.Bold, align = TextAlign.Center)
     if (failed) Primary("Try again", onClick = controller::receive)
     Secondary("Stop", onClick = controller::cancel)
 }
