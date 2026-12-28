@@ -139,3 +139,6 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Phones stay linked after sending, declining or cancelling before acceptance.
 - Select files, tap Send: sling animation, light arrives on the receiver, accept or decline.
 - Turbo switched off. No distance check after linking starts. Not yet verified on devices.
+
+## 0.17.1
+- The catapult animations use the iridescent light waves: wind up, release, settle. Look not yet checked on a device.

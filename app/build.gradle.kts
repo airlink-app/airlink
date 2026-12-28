@@ -11,8 +11,8 @@ android {
         applicationId = "com.airlink"
         minSdk = 29 // Android 10: scoped MediaStore Downloads with pending files
         targetSdk = 36
-        versionCode = 18
-        versionName = "0.17.0"
+        versionCode = 19
+        versionName = "0.17.1"
     }
     signingConfigs {
         getByName("debug") {

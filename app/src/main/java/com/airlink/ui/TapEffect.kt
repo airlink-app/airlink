@@ -10,7 +10,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -28,9 +27,7 @@ private val Violet = Color(0xFFB48CFF)
 private val Rose = Color(0xFFFF9AC6)
 private val Amber = Color(0xFFFFD59A)
 
-private const val REST = 0.64f
 private const val DRAWN = 0.82f
-private const val CENTRE = 0.40f
 
 private fun lerp(a: Float, b: Float, t: Float) = a + (b - a) * t
 
@@ -60,94 +57,135 @@ internal fun TapPairing(state: UiState, paired: List<Person>, controller: Transf
     }
 }
 
-/** The sling draws back while the files are made ready. It is let go by [FxKind.Launch]. */
+// The phones meet top edge to top edge, so light always leaves and arrives through the top of the screen.
+
+/** Waves of light drawn back like a catapult while the files are made ready. [FxKind.Launch] lets go. */
 @Composable
 internal fun Sling(charge: Float, released: Boolean) {
-    val pull by animateFloatAsState(0.3f + 0.7f * charge, tween(850, easing = FastOutSlowInEasing), label = "pull")
+    val pull by animateFloatAsState(0.35f + 0.65f * charge, tween(850, easing = FastOutSlowInEasing), label = "pull")
     val drawIn = remember { Animatable(0f) }
     LaunchedEffect(Unit) { drawIn.animateTo(1f, tween(800, easing = FastOutSlowInEasing)) }
     val loop = rememberInfiniteTransition(label = "strain")
     val strain by loop.animateFloat(
-        -1f, 1f, infiniteRepeatable(tween(90, easing = LinearEasing), RepeatMode.Reverse), label = "strain",
+        -1f, 1f, infiniteRepeatable(tween(110, easing = LinearEasing), RepeatMode.Reverse), label = "strain",
     )
     if (released) return
     Canvas(Modifier.fillMaxSize()) {
         val amount = pull * drawIn.value
         drawRect(Color(0xFF05060F).copy(alpha = 0.72f))
-        val orb = Offset(size.width / 2 + strain * amount * 1.5.dp.toPx(), size.height * lerp(REST, DRAWN, amount))
-        bands(orb, 0.9f)
-        orb(orb, 1f + 0.35f * amount, Color.White)
+        loaded(amount, strain * amount * 3.dp.toPx())
+        edgeGlow(0.35f + 0.65f * amount)
     }
 }
 
-/** One-off flight of the light. */
+/** The stretched waves: bowed downwards and packed tighter the further they are drawn. */
+private fun DrawScope.loaded(amount: Float, shake: Float) {
+    val front = size.height * lerp(0.30f, DRAWN, amount) + shake
+    val spacing = lerp(130f, 46f, amount).dp.toPx()
+    repeat(4) { i -> wave(front - i * spacing, 0.5f + 0.7f * amount, (0.95f - i * 0.2f)) }
+    bloom(Offset(size.width / 2, front), size.width * (0.35f + 0.25f * amount), 0.5f + 0.5f * amount)
+}
+
+/** One-off flight of the light: a short wind-up, a hard release, and a settle. */
 @Composable
 internal fun FxLayer(kind: FxKind, millis: Long) {
     val t = remember(kind) { Animatable(0f) }
     LaunchedEffect(kind) { t.animateTo(1f, tween(millis.toInt(), easing = LinearEasing)) }
     Canvas(Modifier.fillMaxSize()) {
         val p = t.value
-        val x = size.width / 2
-        fun at(fraction: Float) = Offset(x, size.height * fraction)
-        val fade = if (p < 0.75f) 1f else (1f - p) * 4f
+        val top = Offset(size.width / 2, 0f)
+        val fade = if (p < 0.7f) 1f else (1f - p) / 0.3f
         drawRect(Color(0xFF05060F).copy(alpha = 0.72f * if (kind == FxKind.Launch) 1f else fade))
         when (kind) {
-            // Flung upwards: slow to leave, then very fast.
+            // The loaded waves snap upwards and leave through the top.
             FxKind.Launch -> {
-                val y = lerp(DRAWN, -0.15f, p * p * p)
-                // The bands snap back and quiver.
-                val wobble = (1f - p) * kotlin.math.sin(p * 30f) * 0.05f
-                bands(at(REST + wobble), 1f - p)
-                trail(at(y), at(minOf(DRAWN, y + 0.35f * p)))
-                orb(at(y), 1.35f, Color.White)
+                val go = p * p * p
+                val front = size.height * lerp(DRAWN, -0.45f, go)
+                // Bowed down when loaded, whipping over as it flies.
+                val curve = lerp(1.2f, -1.1f, (p * 1.6f).coerceAtMost(1f))
+                repeat(4) { i ->
+                    wave(front + i * size.height * (0.055f + 0.16f * go), curve, 1f - i * 0.2f)
+                }
+                bloom(Offset(top.x, front), size.width * (0.6f + 0.3f * p), 1f)
+                motes(front, p)
+                edgeGlow(1f - p * 0.4f)
             }
-            // Comes down from the other phone and settles.
+            // Comes in through the top, overshoots and springs back.
             FxKind.Arrive -> {
-                val eased = 1f - (1f - p) * (1f - p) * (1f - p)
-                val y = lerp(-0.15f, CENTRE, eased)
-                trail(at(y), at(y - 0.3f * (1f - p)))
-                if (p > 0.45f) burst(at(CENTRE), (p - 0.45f) / 0.55f)
-                orb(at(y), 1.35f - 0.35f * p, Color.White.copy(alpha = fade))
+                val front = size.height * lerp(-0.2f, 0.52f, springOut(p))
+                val curve = 1.1f * (1f - p) + 0.35f
+                repeat(4) { i -> wave(front - i * size.height * 0.11f * (1f - 0.5f * p), curve, fade * (1f - i * 0.2f)) }
+                bloom(Offset(top.x, front), size.width * 0.75f, fade)
+                if (p > 0.3f) flung(top, (p - 0.3f) / 0.7f)
+                edgeGlow(fade)
             }
-            // Fired from below, bursting where the two phones met.
+            // Gathered into the point where the phones meet, then flung down the whole screen.
             FxKind.Link, FxKind.Accept -> {
-                val flight = (p / 0.35f).coerceAtMost(1f)
-                val y = lerp(DRAWN, CENTRE, 1f - (1f - flight) * (1f - flight))
-                if (flight < 1f) {
-                    trail(at(y), at(DRAWN))
-                    orb(at(y), 1.2f, Color.White)
+                if (p < WIND_UP) {
+                    val w = p / WIND_UP
+                    val gather = 1f - (1f - w) * (1f - w)
+                    repeat(3) { i ->
+                        ripple(top, size.height * lerp(0.55f - i * 0.14f, 0.07f + i * 0.025f, gather), w)
+                    }
+                    bloom(top, size.width * lerp(0.45f, 0.95f, gather), 0.4f + 0.6f * w)
+                    edgeGlow(w)
                 } else {
-                    burst(at(CENTRE), (p - 0.35f) / 0.65f)
+                    val r = (p - WIND_UP) / (1f - WIND_UP)
+                    flung(top, r)
+                    bloom(top, size.width * (0.95f + 0.4f * r), fade)
+                    motes(size.height * 1.1f * releaseOut(r), r)
+                    edgeGlow(fade)
                 }
             }
-            // Falls away.
+            // Tugged once, then thrown back out of the top.
             FxKind.Decline -> {
-                val y = lerp(CENTRE, 1.15f, p * p)
-                trail(at(y), at(y - 0.25f * p))
-                orb(at(y), 1f, Rose.copy(alpha = fade))
+                val front = size.height * if (p < WIND_UP) {
+                    lerp(0.42f, 0.55f, p / WIND_UP)
+                } else {
+                    val r = (p - WIND_UP) / (1f - WIND_UP)
+                    lerp(0.55f, -0.35f, r * r * r)
+                }
+                repeat(3) { i -> wave(front + i * size.height * 0.06f, 0.9f - 2f * p, fade * (1f - i * 0.25f)) }
+                bloom(Offset(top.x, front), size.width * 0.6f, fade, Rose)
             }
         }
     }
 }
 
-private fun DrawScope.bands(orb: Offset, alpha: Float) {
-    if (alpha <= 0f) return
-    listOf(0.1f, 0.9f).forEach { side ->
-        val post = Offset(size.width * side, size.height * REST)
-        drawLine(Violet.copy(alpha = 0.45f * alpha), post, orb, 9.dp.toPx(), StrokeCap.Round)
-        drawLine(Color.White.copy(alpha = 0.9f * alpha), post, orb, 2.dp.toPx(), StrokeCap.Round)
-        drawCircle(Aqua.copy(alpha = alpha), 7.dp.toPx(), post)
+private const val WIND_UP = 0.28f
+
+/** Very fast off the mark, then easing to a stop. */
+private fun releaseOut(t: Float): Float {
+    val left = 1f - t
+    return 1f - left * left * left * left
+}
+
+/** Overshoots and settles, like a released band. */
+private fun springOut(t: Float): Float =
+    1f - kotlin.math.exp(-5.5f * t) * kotlin.math.cos(9.5f * t)
+
+/** The iridescent wave fronts, released together and each a beat behind the last. */
+private fun DrawScope.flung(origin: Offset, r: Float) {
+    repeat(4) { i ->
+        val own = ((r - i * 0.09f) / (1f - i * 0.09f)).coerceIn(0f, 1f)
+        if (own > 0f) ripple(origin, size.height * 1.2f * releaseOut(own), (1f - own * own) * (1f - i * 0.15f))
     }
 }
 
-private fun DrawScope.orb(centre: Offset, scale: Float, color: Color) {
-    val radius = 70.dp.toPx() * scale
+/** A curved band of light whose middle sits at [y]. Positive [curve] bows downwards, negative upwards. */
+private fun DrawScope.wave(y: Float, curve: Float, alpha: Float) {
+    val radius = size.width * 1.1f / kotlin.math.abs(curve).coerceAtLeast(0.2f)
+    val centre = Offset(size.width / 2, if (curve >= 0f) y - radius else y + radius)
+    ripple(centre, radius, alpha)
+}
+
+private fun DrawScope.bloom(centre: Offset, radius: Float, strength: Float, tint: Color = Aqua) {
+    if (strength <= 0f) return
     drawCircle(
         Brush.radialGradient(
-            0f to color,
-            0.22f to Color.White.copy(alpha = 0.9f * color.alpha),
-            0.45f to Aqua.copy(alpha = 0.6f * color.alpha),
-            0.75f to Violet.copy(alpha = 0.25f * color.alpha),
+            0f to Color.White.copy(alpha = 0.95f * strength),
+            0.28f to tint.copy(alpha = 0.60f * strength),
+            0.62f to Violet.copy(alpha = 0.28f * strength),
             1f to Color.Transparent,
             center = centre, radius = radius,
         ),
@@ -155,31 +193,46 @@ private fun DrawScope.orb(centre: Offset, scale: Float, color: Color) {
     )
 }
 
-private fun DrawScope.trail(head: Offset, tail: Offset) {
-    if (kotlin.math.abs(head.y - tail.y) < 1f) return
-    drawLine(
-        Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.85f), Color.Transparent), head.y, tail.y),
-        head, tail, 16.dp.toPx(), StrokeCap.Round, blendMode = BlendMode.Plus,
+/** Motes of light thrown along behind the wave. */
+private fun DrawScope.motes(front: Float, p: Float) {
+    repeat(30) { i ->
+        val lag = (i * 0.137f) % 1f
+        val spread = ((i * 0.618f) % 1f - 0.5f) * size.width
+        val y = front * (1f - lag * 0.6f) + lag * 40.dp.toPx()
+        drawCircle(
+            Color.White.copy(alpha = (1f - p) * (1f - lag)),
+            (1.5f + i % 3).dp.toPx(), Offset(size.width / 2 + spread * (0.3f + lag), y), blendMode = BlendMode.Plus,
+        )
+    }
+}
+
+private fun DrawScope.ripple(origin: Offset, radius: Float, alpha: Float) {
+    if (radius < 1f || alpha <= 0f) return
+    val a = alpha.coerceAtMost(1f)
+    val band = 90.dp.toPx()
+    val outer = radius + band / 2
+    val inner = ((radius - band / 2) / outer).coerceIn(0f, 0.97f)
+    fun at(f: Float) = inner + (1f - inner) * f
+    drawCircle(
+        Brush.radialGradient(
+            0f to Color.Transparent,
+            at(0.15f) to Violet.copy(alpha = 0.30f * a),
+            at(0.42f) to Aqua.copy(alpha = 0.46f * a),
+            at(0.55f) to Color.White.copy(alpha = 0.70f * a),
+            at(0.68f) to Amber.copy(alpha = 0.40f * a),
+            at(0.85f) to Rose.copy(alpha = 0.30f * a),
+            1f to Color.Transparent,
+            center = origin, radius = outer,
+        ),
+        outer - band / 2, origin, style = Stroke(band), blendMode = BlendMode.Plus,
     )
 }
 
-/** Rings and sparks thrown out from where the light lands. */
-private fun DrawScope.burst(centre: Offset, p: Float) {
-    if (p <= 0f || p >= 1f) return
-    val eased = 1f - (1f - p) * (1f - p)
-    listOf(Color.White to 1f, Aqua to 0.78f, Violet to 0.6f, Amber to 0.45f).forEach { (color, reach) ->
-        drawCircle(
-            color.copy(alpha = (1f - p) * 0.8f), size.width * reach * eased, centre,
-            style = Stroke((14f * (1f - p) + 1f).dp.toPx()), blendMode = BlendMode.Plus,
-        )
-    }
-    repeat(18) { i ->
-        val angle = i * 0.349f
-        val far = size.width * (0.35f + 0.25f * ((i * 7) % 5) / 5f) * eased
-        drawCircle(
-            Color.White.copy(alpha = 1f - p), (2.5f + i % 3).dp.toPx(),
-            centre + Offset(kotlin.math.cos(angle) * far, kotlin.math.sin(angle) * far), blendMode = BlendMode.Plus,
-        )
-    }
-    orb(centre, 1.6f * (1f - p), Color.White.copy(alpha = 1f - p))
+private fun DrawScope.edgeGlow(strength: Float) {
+    if (strength <= 0f) return
+    val w = 34.dp.toPx()
+    val a = 0.55f * strength.coerceAtMost(1f)
+    drawRect(Brush.horizontalGradient(listOf(Aqua.copy(alpha = a), Color.Transparent), 0f, w))
+    drawRect(Brush.horizontalGradient(listOf(Color.Transparent, Rose.copy(alpha = a)), size.width - w, size.width))
+    drawRect(Brush.verticalGradient(listOf(Color.Transparent, Violet.copy(alpha = a)), size.height - w, size.height))
 }
