@@ -116,3 +116,7 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Needs 0.14.0 and Turbo on for both phones. If it fails, Resume sends the normal way.
 - Adds the INTERNET permission, which Android requires for local sockets.
 - Not yet tested on devices or benchmarked.
+
+## 0.14.1: Turbo setup fixes
+- Falls back to a system-named Wi-Fi Direct group, clears leftovers, retries joining, waits longer.
+- A failure now names the step and reason. Not yet verified on devices.

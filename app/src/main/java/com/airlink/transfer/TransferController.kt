@@ -542,7 +542,7 @@ class TransferController(private val context: Context) {
         doneBytes = already
         scope.launch {
             val info = if (turboOn && _state.value.peerVersion >= TURBO_VERSION) {
-                turbo.host() ?: return@launch turboFailed()
+                turbo.host() ?: return@launch turboFailed(turbo.problem)
             } else {
                 null
             }
@@ -556,10 +556,13 @@ class TransferController(private val context: Context) {
         }
     }
 
-    private fun turboFailed(tellPeer: Boolean = true) {
+    /** [reason] is null when the other phone is the one that failed. */
+    private fun turboFailed(reason: String?) {
+        val tellPeer = reason != null
         turboBlocked = true
         if (tellPeer) send(Msg.TurboFailed)
-        finish("Turbo couldn't run on these phones. Tap Resume to send the normal way.", resumable = true)
+        val what = if (reason != null) "Turbo: $reason." else "Turbo failed on the other phone; its screen says why."
+        finish("$what Tap Resume to send the normal way.", resumable = true)
     }
 
     /** Copies the byte counter kept by the socket thread onto the screen. */
@@ -602,7 +605,7 @@ class TransferController(private val context: Context) {
             throw e
         } catch (e: Exception) {
             Log.w("AirLink", "Turbo receive failed", e)
-            turboFailed()
+            turboFailed("receiving stopped (${e.message ?: e.javaClass.simpleName})")
         } finally {
             ticker.cancel()
         }
@@ -610,7 +613,7 @@ class TransferController(private val context: Context) {
 
     private fun turboSend(info: TurboInfo) = scope.launch {
         set { copy(turbo = true) }
-        val socket = turbo.join(info) ?: return@launch turboFailed()
+        val socket = turbo.join(info) ?: return@launch turboFailed(turbo.problem)
         startTransfer()
         doneBytes = offsets.values.sum()
         set { copy(bytes = doneBytes, resumed = doneBytes) }
@@ -643,7 +646,7 @@ class TransferController(private val context: Context) {
             throw e
         } catch (e: Exception) {
             Log.w("AirLink", "Turbo send failed", e)
-            turboFailed()
+            turboFailed("sending stopped (${e.message ?: e.javaClass.simpleName})")
         } finally {
             ticker.cancel()
         }
@@ -1102,7 +1105,7 @@ class TransferController(private val context: Context) {
                 msg.offset <= prepared[msg.index].size -> offsets[msg.index] = msg.offset
             sending && msg is Msg.Turbo && !starting && _state.value.peerVersion >= TURBO_VERSION ->
                 turboInfo = TurboInfo(msg.network, msg.passphrase, msg.port, msg.token)
-            msg is Msg.TurboFailed && proceeded -> turboFailed(tellPeer = false)
+            msg is Msg.TurboFailed && proceeded -> turboFailed(null)
             !sending && msg is Msg.Hash && accepted && msg.index in alreadySaved -> confirmSaved(msg.index, msg.sha256)
             !sending && msg is Msg.Hash && accepted && msg.index in items -> {
                 hashes[msg.index] = msg.sha256
