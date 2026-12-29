@@ -294,6 +294,7 @@ class GroupHost(
         if (!guest.mine || !guest.theirs || member(guest.endpoint)?.status != MemberStatus.Linking) return
         people.save(person)
         change(guest.endpoint) { copy(status = MemberStatus.Ready) }
+        send(guest, Msg.Grouped)
         fx(FxKind.Accept)
     }
 

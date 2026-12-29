@@ -5,9 +5,9 @@ package com.airlink.core
  * so this highlights a choice for the person to confirm and never connects by itself.
  */
 class Closeness(
-    private val enter: Double = -52.0,
-    private val leave: Double = -60.0,
-    private val margin: Double = 8.0,
+    private val enter: Double = -62.0,
+    private val leave: Double = -70.0,
+    private val margin: Double = 5.0,
     private val expiryMs: Long = 2500,
 ) {
     private class Reading(var rssi: Double, var at: Long, var samples: Int)
@@ -47,6 +47,10 @@ class Closeness(
         val r = readings[tag] ?: return false
         return nowMs - r.at <= 1000 && r.rssi < leave - 6
     }
+
+    /** Every phone heard recently, however weakly it has to be to count as in the room. */
+    fun tags(minimum: Double, nowMs: Long): Set<String> =
+        readings.filterValues { nowMs - it.at <= expiryMs && it.rssi >= minimum }.keys.toSet()
 
     fun clear() {
         readings.clear()

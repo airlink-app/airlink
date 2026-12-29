@@ -117,11 +117,10 @@ data class UiState(
 class TransferController(private val context: Context) {
     private companion object {
         /** First version that understands tap pairing. */
-        const val TAP_VERSION = 18
+        const val TAP_VERSION = 25
         /** The sling is shown at least this long, so it can be seen. */
         const val CHARGE_MS = 1700L
         /** First version that can move a linked pair into a group. */
-        const val AUTO_GROUP_VERSION = 24
         /** After unlinking or cancelling, phones still together wait this long before relinking. */
         const val RELINK_PAUSE_MS = 2500L
         /** First version that can continue an interrupted transfer. */
@@ -138,9 +137,8 @@ class TransferController(private val context: Context) {
 
     private val client = Nearby.getConnectionsClient(context)
     private val store = FileStore(context)
-    /** Both phones must use the same one, or they may not find each other. */
-    private val strategy
-        get() = if (people.groupTest) Strategy.P2P_STAR else Strategy.P2P_POINT_TO_POINT
+    /** One-to-many, so any phone can host a group without a setting. */
+    private val strategy = Strategy.P2P_STAR
     private val serviceId = "com.airlink.transfer.v1"
     val identity = Identity()
     val people = People(context)
@@ -249,31 +247,6 @@ class TransferController(private val context: Context) {
     /** Turbo needs the Wi-Fi radio to itself, so Nearby must leave it alone. */
     private val connectionType
         get() = if (turboOn) ConnectionType.NON_DISRUPTIVE else ConnectionType.DISRUPTIVE
-
-    /** Drops any link and starts looking again in the chosen mode. */
-    fun setGroupTest(on: Boolean) {
-        people.groupTest = on
-        reset()
-    }
-
-    /** Hosting a group. Guests use the ordinary one-to-one flow from their side. */
-    val group by lazy { GroupHost(client, store, identity, people, version, serviceId, ::play) }
-
-    fun startGroup() {
-        if (!people.groupTest) return
-        reset()
-        set { copy(phase = Phase.Group) }
-        group.start()
-    }
-
-    fun stopGroup() {
-        if (phase != Phase.Group) return
-        group.goodbye()
-        scope.launch {
-            delay(300)
-            reset()
-        }
-    }
 
     private val _turbo = MutableStateFlow(people.turbo)
     val turboChoice = _turbo.asStateFlow()
@@ -384,7 +357,6 @@ class TransferController(private val context: Context) {
                     _nearest.value = close
                     if (free && live) watchForTap(close, open)
                     watchSilentLink()
-                    watchForThird(close)
                     refreshTag?.let { tag ->
                         val found = _state.value.peers.firstOrNull { it.tag == tag }
                         if (found != null && phase == Phase.Idle) {
@@ -451,7 +423,7 @@ class TransferController(private val context: Context) {
         val found = _state.value.peers.firstOrNull { it.tag == close } ?: return
         if (found.version < TAP_VERSION) return
         // One side calls first; the other only if nothing arrives.
-        val wait = if (identity.id.take(8) < close) 0L else 900L
+        val wait = if (identity.id.take(8) < close) 0L else 600L
         if (now - approachAt >= wait + jitter) tapConnect(found)
     }
 
@@ -480,23 +452,6 @@ class TransferController(private val context: Context) {
                 Log.w("AirLink", "Link attempt failed", it)
                 linkFailed()
             }
-        }
-    }
-
-    /** Linked, and another phone touches this one: this phone is the one they all touch, so it hosts. */
-    private fun watchForThird(close: String?) {
-        val current = _state.value
-        val linked = peer?.id?.take(8) ?: return
-        if (!people.groupTest || phase != Phase.Connected || current.refreshing || current.selected.isNotEmpty()) return
-        if (close == null || close == linked || current.peerVersion < AUTO_GROUP_VERSION) return
-        becomingHost = true
-        send(Msg.Regroup)
-        haptics.detected()
-        set { copy(refreshing = true) }
-        if (!AirLinkApp.panelVisible) onTapDetected()
-        scope.launch {
-            delay(600) // let the message reach the other phone
-            startGroup()
         }
     }
 
@@ -1101,8 +1056,7 @@ class TransferController(private val context: Context) {
         val seconds = (SystemClock.elapsedRealtime() - last.startedAt) / 1000
         val speed = last.speed?.average?.takeIf { it > 0 }
             ?.let { " · ${Formatter.formatFileSize(context, it.toLong())}/s" }.orEmpty()
-        val mode = if (people.groupTest) "Group mode" else "Normal mode"
-        return "$what · %d:%02d".format(seconds / 60, seconds % 60) + speed + " · $mode"
+        return "$what · %d:%02d".format(seconds / 60, seconds % 60) + speed
     }
 
     /** Ends the session but keeps the result on screen. Disconnect is delayed so the last message is delivered. */

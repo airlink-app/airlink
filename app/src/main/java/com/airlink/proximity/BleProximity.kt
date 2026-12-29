@@ -26,6 +26,7 @@ class BleProximity(context: Context) {
     private val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
     private val closeness = Closeness()
     private var advertising = false
+    private var beacon = ""
     private var scanning = false
 
     private val advertiseCallback = object : AdvertiseCallback() {
@@ -47,17 +48,22 @@ class BleProximity(context: Context) {
 
     fun anyNearby() = closeness.anyAbove(-80.0, SystemClock.elapsedRealtime())
 
+    fun tags() = closeness.tags(-80.0, SystemClock.elapsedRealtime())
+
     fun movedAway(tag: String) = closeness.movedAway(tag, SystemClock.elapsedRealtime())
 
     fun advertise(on: Boolean, tag: String) {
-        if (on == advertising) return
+        // A group guest sends its host's tag, so the beacon can change while running.
+        if (on == advertising && (!on || tag == beacon)) return
+        if (on && advertising) advertise(false, beacon)
+        beacon = tag
         runCatching {
             val advertiser = adapter?.bluetoothLeAdvertiser ?: return
             if (on) {
                 val bytes = ByteArray(4) { tag.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
                 val settings = AdvertiseSettings.Builder()
                     .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
-                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                     .setConnectable(false)
                     .build()
                 val data = AdvertiseData.Builder().addServiceData(service, bytes).build()
