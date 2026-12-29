@@ -75,6 +75,7 @@ fun PanelScreen(
     val me by controller.people.profile.collectAsStateWithLifecycle()
     val paired by controller.people.paired.collectAsStateWithLifecycle()
     val visibility by controller.visibility.collectAsStateWithLifecycle()
+    val crowd by controller.crowd.collectAsStateWithLifecycle()
 
     val screen = if (state.phase == Phase.Group) {
         Screen.Group
@@ -201,7 +202,7 @@ fun PanelScreen(
                             Screen.Setup -> Setup(bluetoothOn, wifiOn, needsWifi, time, onBluetooth, onWifi, onClose)
                             Screen.Choose -> Choose(
                                 me, time, visibility, state.linking, onVisibility, onSend, onReceive, onClose,
-                                if (controller.people.groupTest) controller::startGroup else null,
+                                if (crowd) controller::startGroup else null,
                             )
                             Screen.Nearby -> Nearby(state, paired, controller)
                             Screen.Pairing, Screen.Hidden, Screen.Launch -> Unit
@@ -280,7 +281,7 @@ private fun Choose(
             Action("Receive", "Be visible", up = false, Modifier.weight(1f), onReceive)
         }
     }
-    if (onGroup != null) Primary("Group send", onClick = onGroup)
+    if (onGroup != null) Primary("Start a group send", onClick = onGroup)
     Appear(1) {
         Card {
             Label("Discovery", 16.sp, FontWeight.SemiBold)
@@ -408,6 +409,10 @@ private fun Connected(
     Label(if (state.refreshing) "Refreshing link…" else "Linked", 15.sp, color = Green)
     Label(state.peerName, 26.sp, FontWeight.Bold, align = TextAlign.Center)
     if (state.refreshing) return
+    if (state.inGroup) {
+        GroupGuest(state, controller)
+        return
+    }
     if (state.notice.isNotEmpty()) Sub(state.notice, align = TextAlign.Center)
     val unfinished = pending?.takeIf { it.peerId == state.peerId && state.selected.isEmpty() }
     if (state.selected.isNotEmpty()) {
@@ -430,9 +435,28 @@ private fun Connected(
             Appear(0) { Primary("Select files", onClick = onSend) }
         }
         if (state.peerVersion < controller.version) Secondary("Send them the update", onClick = onSendUpdate)
-        if (controller.people.groupTest) Secondary("Start a group instead", onClick = controller::startGroup)
+        val crowd by controller.crowd.collectAsStateWithLifecycle()
+        if (crowd) Secondary("Start a group send", onClick = controller::startGroup)
         Appear(1) { Secondary("Unlink", onClick = controller::cancel) }
     }
+}
+
+/** A guest's page: wait for the host, invite a friend, or leave. */
+@Composable
+private fun GroupGuest(state: UiState, controller: TransferController) {
+    if (state.notice.isNotEmpty()) Sub(state.notice, align = TextAlign.Center)
+    Card {
+        Label("You're in ${state.peerName}'s group", 16.sp, FontWeight.SemiBold)
+        Sub("Waiting for ${state.peerName} to send. Only the host can send files.")
+    }
+    Card {
+        Phones(searching = true)
+        Label(
+            "Invite a friend: they touch the top of their phone to yours",
+            14.sp, FontWeight.SemiBold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center,
+        )
+    }
+    Secondary("Leave group", onClick = controller::cancel)
 }
 
 /** Two phones meeting top edge to top edge, with a glow where they touch. */

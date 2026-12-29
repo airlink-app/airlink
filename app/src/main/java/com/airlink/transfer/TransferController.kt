@@ -96,6 +96,8 @@ data class UiState(
     val turbo: Boolean = false,
     /** Reconnecting by itself to use Wi-Fi or Turbo. */
     val refreshing: Boolean = false,
+    /** A guest in someone's group: only the host sends. */
+    val inGroup: Boolean = false,
     /** Linked underneath; waiting for both screens before the countdown. */
     val syncing: Boolean = false,
     val fx: Fx? = null,
@@ -248,6 +250,41 @@ class TransferController(private val context: Context) {
     private val connectionType
         get() = if (turboOn) ConnectionType.NON_DISRUPTIVE else ConnectionType.DISRUPTIVE
 
+    /** Hosting a group. Guests use the ordinary one-to-one flow from their side. */
+    val group by lazy { GroupHost(client, store, identity, people, version, serviceId, ::play) }
+
+    private val _crowd = MutableStateFlow(false)
+    /** Two or more other phones are around, so a group send makes sense. */
+    val crowd = _crowd.asStateFlow()
+
+    /** Whoever taps this hosts. A phone already linked is told to come along. */
+    fun startGroup() {
+        if (_state.value.inGroup || phase == Phase.Group) return
+        if (phase != Phase.Connected) return enterGroup()
+        becomingHost = true
+        send(Msg.Regroup)
+        set { copy(refreshing = true) }
+        scope.launch {
+            delay(600) // let the message reach the other phone
+            enterGroup()
+        }
+    }
+
+    private fun enterGroup() {
+        reset()
+        set { copy(phase = Phase.Group) }
+        group.start()
+    }
+
+    fun stopGroup() {
+        if (phase != Phase.Group) return
+        group.goodbye()
+        scope.launch {
+            delay(300)
+            reset()
+        }
+    }
+
     private val _turbo = MutableStateFlow(people.turbo)
     val turboChoice = _turbo.asStateFlow()
 
@@ -275,6 +312,8 @@ class TransferController(private val context: Context) {
     fun refreshLink() {
         if (phase != Phase.Connected || _state.value.peerVersion < REFRESH_VERSION) return
         if (_state.value.link.startsWith("Fast")) return
+        // A group guest just leaves and comes back; the host keeps running.
+        if (_state.value.inGroup) return refreshBoth(dial = true)
         send(Msg.Refresh)
         refreshBoth()
     }
@@ -345,9 +384,12 @@ class TransferController(private val context: Context) {
                     tapMode(open && free, prewarm)
                     // Kept steady: the other phone needs the beacon throughout, and Android
                     // silently throttles apps that keep restarting a scan.
-                    val live = open || _state.value.linking ||
+                    val guest = _state.value.inGroup && phase == Phase.Connected
+                    val live = open || guest || _state.value.linking ||
                         (_visibility.value != Visibility.Off && inUse())
-                    ble.advertise(live || armed || phase == Phase.Advertising, identity.id.take(8))
+                    // A guest beacons the host's tag: a friend who touches it joins the host.
+                    val tag = peer?.id?.take(8)?.takeIf { guest } ?: identity.id.take(8)
+                    ble.advertise(live || armed || phase == Phase.Advertising, tag)
                     if (live && now - scanStartedAt > 10 * 60_000L) {
                         ble.scan(false)
                         scanStartedAt = now
@@ -355,6 +397,8 @@ class TransferController(private val context: Context) {
                     ble.scan(live)
                     val close = if (live) ble.closest() else null
                     _nearest.value = close
+                    val linked = peer?.id?.take(8)?.takeIf { phase == Phase.Connected }
+                    _crowd.value = live && (ble.tags() + setOfNotNull(linked) - identity.id.take(8)).size >= 2
                     if (free && live) watchForTap(close, open)
                     watchSilentLink()
                     refreshTag?.let { tag ->
@@ -586,6 +630,9 @@ class TransferController(private val context: Context) {
     fun select(uris: List<Uri>, sendNow: Boolean = false) {
         if (phase == Phase.Group) return group.choose(uris)
         if (silent) reset()
+        if (_state.value.inGroup && phase == Phase.Connected) {
+            return set { copy(notice = "Only ${_state.value.peerName} can send in this group.") }
+        }
         if (phase == Phase.Connected) return draft(uris, sendNow)
         if (busy) return set { copy(message = "Finish or cancel the current transfer first.") }
         reset()
@@ -1048,6 +1095,7 @@ class TransferController(private val context: Context) {
         _state.value = UiState(
             phase = Phase.Connected, peerName = last.peerName, peerAvatar = last.peerAvatar,
             peerId = last.peerId, peerVersion = last.peerVersion, link = last.link, notice = notice,
+            inGroup = last.inGroup,
         )
     }
 
@@ -1360,7 +1408,7 @@ class TransferController(private val context: Context) {
                 backToLinked("${_state.value.peerName} cancelled.")
                 play(FxKind.Decline)
             }
-            msg is Msg.Cancel -> finish("The other device cancelled.")
+            msg is Msg.Cancel -> finish(if (_state.value.inGroup) "The group ended." else "The other device cancelled.")
             msg is Msg.Hello && peer == null -> {
                 if (!verifySignature(msg.publicKey, handshakeData(token, !sending), msg.signature)) {
                     return fail("Couldn't verify the other device.")
@@ -1438,7 +1486,11 @@ class TransferController(private val context: Context) {
                 turboInfo = TurboInfo(msg.network, msg.passphrase, msg.port, msg.token)
             msg is Msg.TurboFailed && proceeded -> turboFailed(null)
             msg is Msg.Refresh && proceeded && phase == Phase.Connected -> refreshBoth()
-            msg is Msg.Regroup && proceeded && phase == Phase.Connected && people.groupTest -> joinHost()
+            msg is Msg.Regroup && proceeded && phase == Phase.Connected -> joinHost()
+            msg is Msg.Grouped && proceeded -> {
+                set { copy(inGroup = true) }
+                if (!AirLinkApp.panelVisible) onTapDetected()
+            }
             msg is Msg.SetTurbo && proceeded && phase == Phase.Connected -> {
                 applyTurbo(msg.on)
                 refreshBoth()

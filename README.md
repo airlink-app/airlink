@@ -165,3 +165,9 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - A third phone touching a linked one makes it the host; the first friend rejoins by itself.
 - After a drop, rejoin and send again to those who missed it; files of 20 MB or more continue where they stopped.
 - Not yet tested on devices.
+
+## 0.22.0
+- No Group mode setting: every connection is one-to-many (speed against the old mode not measured).
+- "Start a group send" appears with 2+ phones around; whoever taps it hosts. Guests get a waiting page.
+- A friend can join by touching the host or a guest.
+- Detection is more sensitive and beacon power higher. Not yet tested on devices.
