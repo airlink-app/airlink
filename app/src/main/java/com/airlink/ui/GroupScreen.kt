@@ -24,7 +24,7 @@ internal fun Group(controller: TransferController, onSelect: () -> Unit) {
     if (group.members.size < GroupHost.MAX && open) {
         Card {
             Label(
-                "Friends: touch the top of your phone to the top of this one",
+                "Friends: touch the top of your phone to the top of this one. Dropped? Touch again.",
                 15.sp, FontWeight.Bold, modifier = Modifier.fillMaxWidth(), align = TextAlign.Center,
             )
         }
@@ -39,7 +39,12 @@ internal fun Group(controller: TransferController, onSelect: () -> Unit) {
         }
         if (group.files.isNotEmpty()) {
             Sub("${group.files.size} file(s) · ${fileSize(group.total)}", align = TextAlign.Center)
-            if (someone) Primary("Send to everyone", onClick = controller.group::sendFiles)
+            val got = group.members.any { it.status == MemberStatus.Done }
+            val missed = group.members.any {
+                it.status == MemberStatus.Ready || it.status == MemberStatus.Declined
+            }
+            if (got && missed) Primary("Send to those who missed it") { controller.group.sendFiles(missedOnly = true) }
+            if (someone) Primary("Send to everyone") { controller.group.sendFiles() }
             Secondary("Choose other files", onClick = onSelect)
         } else if (someone) {
             Primary("Select files", onClick = onSelect)

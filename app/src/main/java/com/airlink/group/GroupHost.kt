@@ -155,8 +155,10 @@ class GroupHost(
     }
 
     /** Prepares once, then asks everyone who is linked. */
-    fun sendFiles() {
-        val ready = setOf(MemberStatus.Ready, MemberStatus.Done, MemberStatus.Declined)
+    fun sendFiles(missedOnly: Boolean = false) {
+        val ready = setOfNotNull(
+            MemberStatus.Ready, MemberStatus.Declined, MemberStatus.Done.takeUnless { missedOnly },
+        )
         val targets = _state.value.members.filter { it.status in ready }.mapNotNull { guests[it.endpoint] }
         val files = _state.value.files
         if (!open || targets.isEmpty() || files.isEmpty()) return

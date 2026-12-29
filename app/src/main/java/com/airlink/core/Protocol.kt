@@ -37,6 +37,8 @@ sealed interface Msg {
     data object Discard : Msg
     /** This phone's screen is up and it can start the countdown. */
     data object Ready : Msg
+    /** "I'm hosting a group now: join me." */
+    data object Regroup : Msg
     /** Start the countdown now. */
     data object Go : Msg
     /** Stop linking. [again] lets the phones relink as soon as they are brought back. */
@@ -91,6 +93,7 @@ object Protocol {
                 is Msg.SetTurbo -> { o.writeByte(17); o.writeBoolean(msg.on) }
                 Msg.Discard -> o.writeByte(18)
                 Msg.Ready -> o.writeByte(19)
+                Msg.Regroup -> o.writeByte(22)
                 Msg.Go -> o.writeByte(20)
                 is Msg.Abort -> { o.writeByte(21); o.writeBoolean(msg.again) }
                 Msg.Unknown -> o.writeByte(127)
@@ -129,6 +132,7 @@ object Protocol {
             17 -> Msg.SetTurbo(i.readBoolean())
             18 -> Msg.Discard
             19 -> Msg.Ready
+            22 -> Msg.Regroup
             20 -> Msg.Go
             21 -> Msg.Abort(i.readBoolean())
             else -> Msg.Unknown

@@ -160,3 +160,8 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - Host taps Group send; up to 3 phones join by touching it; same files to all who accept, at the same time.
 - Guests answer within 30 s. The host does not resume an interrupted group send.
 - Automatic host detection by touch is not built. Not yet tested on devices.
+
+## 0.21.0: group send, continued
+- A third phone touching a linked one makes it the host; the first friend rejoins by itself.
+- After a drop, rejoin and send again to those who missed it; files of 20 MB or more continue where they stopped.
+- Not yet tested on devices.

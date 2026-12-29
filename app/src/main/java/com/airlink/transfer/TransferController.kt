@@ -120,6 +120,8 @@ class TransferController(private val context: Context) {
         const val TAP_VERSION = 18
         /** The sling is shown at least this long, so it can be seen. */
         const val CHARGE_MS = 1700L
+        /** First version that can move a linked pair into a group. */
+        const val AUTO_GROUP_VERSION = 24
         /** After unlinking or cancelling, phones still together wait this long before relinking. */
         const val RELINK_PAUSE_MS = 2500L
         /** First version that can continue an interrupted transfer. */
@@ -212,6 +214,7 @@ class TransferController(private val context: Context) {
     private var skipTag: String? = null
     private var skipUntil = 0L
     private var aborting = false
+    private var becomingHost = false
     private var preparingLink = false
     private var burstStarted = false
     private var animated = false
@@ -303,9 +306,12 @@ class TransferController(private val context: Context) {
         refreshBoth()
     }
 
-    private fun refreshBoth() {
+    private fun refreshBoth(dial: Boolean? = null) {
         val last = _state.value
         val tag = peer?.id?.take(8) ?: return
+        // Replaces anything already pending, including this phone's own plan to host.
+        scope.cancel()
+        scope = newScope()
         set { copy(refreshing = true) }
         scope.launch {
             delay(600) // let the message reach the other phone
@@ -315,7 +321,7 @@ class TransferController(private val context: Context) {
                 copy(refreshing = true, peerName = last.peerName, peerAvatar = last.peerAvatar, peerId = last.peerId)
             }
             // One side calls, chosen the same way on both.
-            if (identity.id.take(8) < tag) refreshTag = tag
+            if (dial ?: (identity.id.take(8) < tag)) refreshTag = tag
             scope.launch {
                 delay(15_000)
                 if (_state.value.refreshing) finish("Couldn't refresh the link. Touch the phones together again.")
@@ -378,6 +384,7 @@ class TransferController(private val context: Context) {
                     _nearest.value = close
                     if (free && live) watchForTap(close, open)
                     watchSilentLink()
+                    watchForThird(close)
                     refreshTag?.let { tag ->
                         val found = _state.value.peers.firstOrNull { it.tag == tag }
                         if (found != null && phase == Phase.Idle) {
@@ -474,6 +481,31 @@ class TransferController(private val context: Context) {
                 linkFailed()
             }
         }
+    }
+
+    /** Linked, and another phone touches this one: this phone is the one they all touch, so it hosts. */
+    private fun watchForThird(close: String?) {
+        val current = _state.value
+        val linked = peer?.id?.take(8) ?: return
+        if (!people.groupTest || phase != Phase.Connected || current.refreshing || current.selected.isNotEmpty()) return
+        if (close == null || close == linked || current.peerVersion < AUTO_GROUP_VERSION) return
+        becomingHost = true
+        send(Msg.Regroup)
+        haptics.detected()
+        set { copy(refreshing = true) }
+        if (!AirLinkApp.panelVisible) onTapDetected()
+        scope.launch {
+            delay(600) // let the message reach the other phone
+            startGroup()
+        }
+    }
+
+    /** The phone we were linked to is hosting: drop the pair link and join it, with no new touch. */
+    private fun joinHost() {
+        val tag = peer?.id?.take(8) ?: return
+        // Both noticed a third phone at once: the lower ID keeps hosting.
+        if (becomingHost && identity.id.take(8) < tag) return
+        refreshBoth(dial = true)
     }
 
     /** While connecting out of sight: start over if it stalls. */
@@ -1036,6 +1068,7 @@ class TransferController(private val context: Context) {
         peerReady = false
         sentReady = false
         aborting = false
+        becomingHost = false
         preparingLink = false
         burstStarted = false
         animated = false
@@ -1451,6 +1484,7 @@ class TransferController(private val context: Context) {
                 turboInfo = TurboInfo(msg.network, msg.passphrase, msg.port, msg.token)
             msg is Msg.TurboFailed && proceeded -> turboFailed(null)
             msg is Msg.Refresh && proceeded && phase == Phase.Connected -> refreshBoth()
+            msg is Msg.Regroup && proceeded && phase == Phase.Connected && people.groupTest -> joinHost()
             msg is Msg.SetTurbo && proceeded && phase == Phase.Connected -> {
                 applyTurbo(msg.on)
                 refreshBoth()
