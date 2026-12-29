@@ -48,6 +48,9 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import com.airlink.core.Diag
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -368,7 +371,21 @@ class TransferController(private val context: Context) {
         )
     }
 
+    private fun describe(state: UiState): String {
+        var note = listOf(state.message, state.notice).filter { it.isNotEmpty() }.joinToString(" | ")
+        if (state.peerName.isNotEmpty()) note = note.replace(state.peerName, "(peer)")
+        val flags = listOfNotNull(
+            "linking".takeIf { state.linking }, "refreshing".takeIf { state.refreshing },
+            "inGroup".takeIf { state.inGroup }, "animating".takeIf { state.pairing != null },
+            state.link.takeIf { it.isNotEmpty() },
+        ).joinToString()
+        return "state ${state.phase} [$flags] $note"
+    }
+
     init {
+        CoroutineScope(Dispatchers.Main).launch {
+            _state.map(::describe).distinctUntilChanged().collect(Diag::log)
+        }
         CoroutineScope(Dispatchers.IO).launch { resumeStore.prune(PendingStore.KEEP_MS) }
         // Keeps advertising, discovery and the beacon matched to what the app is doing.
         CoroutineScope(Dispatchers.Main).launch {
@@ -436,7 +453,10 @@ class TransferController(private val context: Context) {
             if (!searching) {
                 searching = true
                 client.startDiscovery(serviceId, discovery, DiscoveryOptions.Builder().setStrategy(strategy).build())
-                    .addOnFailureListener { searching = false }
+                    .addOnFailureListener {
+                        searching = false
+                        Diag.error("search failed to start", it)
+                    }
             }
         } else if (searching && phase != Phase.Discovering) {
             searching = false
@@ -461,6 +481,7 @@ class TransferController(private val context: Context) {
         }
         if (approachTag != close) {
             approachTag = close
+            Diag.log("close to $close")
             approachAt = now
             jitter = (0L..150L).random() // so two failed attempts don't collide again
         }
@@ -472,6 +493,7 @@ class TransferController(private val context: Context) {
     }
 
     private fun tapConnect(peer: Peer) {
+        Diag.log("dialling ${peer.tag} v${peer.version}")
         if (phase == Phase.Done) newSession()
         skip(peer.tag)
         approachTag = null
@@ -493,7 +515,7 @@ class TransferController(private val context: Context) {
         ).addOnFailureListener {
             // If the other phone's call already came through, keep that one.
             if (phase == Phase.Connecting && token.isEmpty()) {
-                Log.w("AirLink", "Link attempt failed", it)
+                Diag.error("dial failed", it)
                 linkFailed()
             }
         }
@@ -513,6 +535,7 @@ class TransferController(private val context: Context) {
         if (aborting || !current.linking || current.refreshing || current.pairing != null) return
         if (phase != Phase.Connecting) return
         if (SystemClock.elapsedRealtime() - linkStartedAt > LINK_TIMEOUT_MS) {
+            Diag.log("link timed out")
             linkFailed()
         }
     }
@@ -716,7 +739,7 @@ class TransferController(private val context: Context) {
             AdvertisingOptions.Builder().setStrategy(strategy).setConnectionType(connectionType).build(),
         ).addOnFailureListener {
             armed = false
-            Log.w("AirLink", "Couldn't become discoverable", it)
+            Diag.error("couldn't become discoverable", it)
         }
     }
 
@@ -1138,7 +1161,7 @@ class TransferController(private val context: Context) {
     }
 
     private fun fail(message: String, error: Throwable? = null) {
-        if (error != null) Log.w("AirLink", message, error)
+        if (error != null) Diag.error(message, error)
         finish(message)
     }
 
@@ -1161,6 +1184,7 @@ class TransferController(private val context: Context) {
                 val (tag, theirs) = advert
                 val saved = people.paired.value.firstOrNull { tag.isNotEmpty() && it.id.startsWith(tag) }
                 if (advert.pairedOnly && saved == null) return@set this
+                if (peers.none { it.id == id }) Diag.log("found $tag v$theirs")
                 val name = if (advert.pairedOnly) saved!!.name else advert.name
                 // Replace an older entry from the same device so it isn't listed twice.
                 copy(peers = peers.filterNot { it.id == id || (tag.isNotEmpty() && it.tag == tag) } + Peer(id, name, tag, theirs))
@@ -1180,6 +1204,7 @@ class TransferController(private val context: Context) {
         override fun onConnectionInitiated(id: String, info: ConnectionInfo) {
             val standby = armed && (phase == Phase.Idle || phase == Phase.Done)
             val expected = standby || phase == Phase.Advertising || (phase == Phase.Connecting && id == endpoint)
+            Diag.log("call from ${parseAdvert(info.endpointName).tag}, accepted=$expected, incoming=${info.isIncomingConnection}")
             if (!expected) {
                 client.rejectConnection(id)
                 return
@@ -1217,6 +1242,7 @@ class TransferController(private val context: Context) {
 
         override fun onConnectionResult(id: String, resolution: ConnectionResolution) {
             if (id != endpoint || phase == Phase.Done) return
+            Diag.log("connect result ${resolution.status.statusCode} ${resolution.status.statusMessage.orEmpty()}")
             if (!resolution.status.isSuccess) {
                 if (_state.value.linking) return linkFailed()
                 return fail("The connection was declined or failed.")
@@ -1240,6 +1266,7 @@ class TransferController(private val context: Context) {
 
         override fun onDisconnected(id: String) {
             if (id != endpoint || phase == Phase.Done) return
+            Diag.log("disconnected in $phase")
             // During a refresh the other phone may hang up first; that is expected.
             if (_state.value.refreshing && phase == Phase.Connected) return
             if (aborting) return
@@ -1614,7 +1641,7 @@ class TransferController(private val context: Context) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w("AirLink", "Save failed", e)
+                Diag.error("save failed", e)
                 null
             }
             partial?.delete()

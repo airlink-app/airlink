@@ -39,6 +39,7 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Label("AirLink", 34.sp, FontWeight.Bold, modifier = Modifier.padding(start = 6.dp, bottom = 4.dp))
+            Appear(0) { SetupCheck(controller) }
             Appear(0) {
                 Card {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -91,6 +92,7 @@ fun SettingsScreen(
                     Pill("Check for a newer version", "›", onClick = onCheckUpdate)
                 }
             }
+            Appear(3) { ProblemReport(controller, versionName) }
             Appear(4) { Primary("Add to quick settings", onClick = onAddTile) }
             Sub(
                 "Send and receive from quick settings or the Share menu.",

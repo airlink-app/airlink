@@ -3,7 +3,7 @@ package com.airlink.group
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
-import android.util.Log
+import com.airlink.core.Diag
 import com.airlink.core.Msg
 import com.airlink.core.Protocol
 import com.airlink.core.deviceId
@@ -107,6 +107,7 @@ class GroupHost(
     }
 
     fun start() {
+        Diag.log("group: start")
         val options = AdvertisingOptions.Builder()
             .setStrategy(Strategy.P2P_STAR).setConnectionType(ConnectionType.DISRUPTIVE).build()
         val name = "${identity.id.take(8)}~$version|${people.profile.value.name}"
@@ -116,7 +117,7 @@ class GroupHost(
                 delay(700)
                 client.stopAdvertising()
                 client.startAdvertising(name, serviceId, lifecycle, options).addOnFailureListener { error ->
-                    Log.w("AirLink", "Couldn't start the group", error)
+                    Diag.error("group: couldn't start", error)
                     _state.update { s -> s.copy(message = "Couldn't start. Check Bluetooth and Wi-Fi, then try again.") }
                 }
             }
@@ -170,7 +171,7 @@ class GroupHost(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.w("AirLink", "Couldn't read a file", e)
+                Diag.error("group: couldn't read a file", e)
                 return@launch finish("A file couldn't be read. Choose it again.")
             }
             val total = prepared.sumOf { it.size }
@@ -241,7 +242,7 @@ class GroupHost(
                 }
             }
         } catch (e: Exception) {
-            Log.w("AirLink", "Couldn't send to a guest", e)
+            Diag.error("group: send to guest failed", e)
             fail(guest)
         }
     }
@@ -255,6 +256,7 @@ class GroupHost(
 
     /** A guest left. During a send the row stays, so the host can see who missed out. */
     private fun dropped(endpoint: String) {
+        Diag.log("group: guest left while ${member(endpoint)?.status}")
         val guest = guests.remove(endpoint) ?: return
         guest.clearTransfer()
         val status = member(endpoint)?.status ?: return
@@ -277,6 +279,7 @@ class GroupHost(
     }
 
     private fun finish(message: String) {
+        Diag.log("group: $message")
         hashes.forEach { it.cancel() }
         store.clearStaging()
         _state.update { it.copy(stage = Stage.Finished, message = message) }
@@ -311,11 +314,13 @@ class GroupHost(
                 val present = s.members.filter { it.endpoint in guests }
                 s.copy(members = present + Member(id, advert.name, code = info.authenticationDigits), message = "")
             }
+            Diag.log("group: ${advert.tag} joining, ${guests.size} of $MAX")
             client.acceptConnection(id, payloads).addOnFailureListener { dropped(id) }
         }
 
         override fun onConnectionResult(id: String, resolution: ConnectionResolution) {
             val guest = guests[id] ?: return
+            Diag.log("group: connect result ${resolution.status.statusCode}")
             if (!resolution.status.isSuccess) return dropped(id)
             val me = people.profile.value
             val signature = identity.sign(handshakeData(guest.token, false))

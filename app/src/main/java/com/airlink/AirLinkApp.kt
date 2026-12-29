@@ -7,10 +7,24 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.provider.Settings
+import com.airlink.core.Diag
+import java.io.File
 import com.airlink.transfer.TransferController
 import com.airlink.ui.PanelActivity
 
 class AirLinkApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        Diag.init(File(filesDir, "diag.log"))
+        Diag.log("app started")
+        // Record a crash, then let Android handle it as usual.
+        val usual = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            Diag.error("CRASH", error)
+            usual?.uncaughtException(thread, error)
+        }
+    }
+
     val controller by lazy {
         TransferController(this).also {
             it.onIncoming = ::showRequest

@@ -171,3 +171,7 @@ Dependency versions are a known-compatible set, not necessarily the newest. Chec
 - "Start a group send" appears with 2+ phones around; whoever taps it hosts. Guests get a waiting page.
 - A friend can join by touching the host or a guest.
 - Detection is more sensitive and beacon power higher. Not yet tested on devices.
+
+## 0.23.0
+- Problem report: a local log (no file or people's names), shared only when tapped.
+- Setup check: permissions, radios, overlay, battery and discovery, each with a fix button.
