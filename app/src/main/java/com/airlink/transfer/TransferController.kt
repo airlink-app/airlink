@@ -31,6 +31,7 @@ import com.airlink.people.People
 import com.airlink.people.Person
 import com.airlink.people.Visibility
 import com.airlink.files.FileStore
+import com.airlink.group.GroupHost
 import com.airlink.files.Prepared
 import com.airlink.files.SourceFile
 import com.airlink.service.TransferService
